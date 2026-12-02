@@ -1,0 +1,36 @@
+name: build
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  csharp:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+      - name: Build every C# project
+        run: |
+          find . -name "*.csproj" -not -path "./.git/*" -print0 | while IFS= read -r -d '' proj; do
+            echo "Building $proj"
+            dotnet build "$proj" --nologo -v q
+          done
+
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install SDK and compile every Python file
+        run: |
+          pip install -r getting-started/power-platform-api/python-sdk/requirements.txt
+          python -m compileall -q getting-started samples

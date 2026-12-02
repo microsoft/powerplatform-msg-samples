@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Power Platform API documentation
+    url: https://learn.microsoft.com/rest/api/power-platform/
+    about: Reference documentation for every Power Platform API operation.
+  - name: Report a security vulnerability
+    url: https://aka.ms/security.md/msrc/create-report
+    about: Don't file security issues publicly. Report them to the Microsoft Security Response Center.

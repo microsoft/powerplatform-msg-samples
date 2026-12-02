@@ -1,0 +1,28 @@
+name: Sample bug
+description: Something in a sample doesn't work as documented.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: input
+    id: path
+    attributes:
+      label: Sample folder
+      placeholder: samples/governance/python-sdk/list-connector-policies
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: Include the command you ran and the full error. Remove tokens, tenant IDs, and other identifiers first.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+  - type: input
+    id: versions
+    attributes:
+      label: Tool and SDK versions
+      placeholder: .NET 10, Microsoft.PowerPlatform.Management 2.x
