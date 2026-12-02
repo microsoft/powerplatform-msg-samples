@@ -13,7 +13,7 @@ metadata.
 | **Level** | Beginner |
 | **Version** | 1.4.0 |
 
-Use it before you plan a Standard-to-Full schema migration. To run the migration itself, use the
+Use it to scope a Standard-to-Full schema migration: what you have, what's custom, and what needs attention. To run the migration itself, use the
 [Dataverse migration toolkit](../dataverse-migration-toolkit/README.md).
 
 ## Download
@@ -41,14 +41,15 @@ folder.
    the Power Platform CLI's public client app and keeps the token in memory only.
 8. Wait for collection to finish. Large environments can take several minutes. The collector creates a folder and a
    ZIP file on your desktop.
-9. Open `report.html` and review every file before you share the ZIP.
+9. Open `report.html` to plan your migration. If you share the ZIP with anyone, such as your implementation partner, review
+   every file first.
 
 ## If it doesn't start or stops early
 
 Run `Run-Diagnostics.cmd preflight` (or the script with `-Preflight`). It checks the computer without collecting
 anything: PowerShell version and language mode, execution policy, modules, the Power Platform CLI, the temp folder,
 and HTTPS to Microsoft Entra sign-in. Add `-EnvironmentUrl https://YOUR-ORG.crm.dynamics.com` to check the environment
-too. It saves `Dataverse-Diagnostics-Preflight-<time>.txt` on the desktop; send that file if anything says FAIL.
+too. It saves `Dataverse-Diagnostics-Preflight-<time>.txt` on the desktop, which lists what to fix for every line that says FAIL.
 
 Common causes on locked-down computers:
 
@@ -60,7 +61,7 @@ Common causes on locked-down computers:
 | Error 53003 at sign-in | Conditional Access blocks the Microsoft public client. See [Use your own app registration](#use-your-own-app-registration). |
 
 If collection finishes but the manifest or ZIP can't be created, the collector says so and keeps every file in the
-output folder. Zip that folder yourself and send it.
+output folder. Zip that folder yourself if you need one file.
 
 ## What it collects
 
@@ -89,7 +90,7 @@ apps, flows, and agents. If that's unavailable, it continues with its Dataverse 
 
 The output can contain personal data and confidential configuration metadata, including names, email addresses, user
 IDs, endpoint names, and non-secret environment variable values. Secret-type and credential-like values are redacted by
-default. Review the ZIP before you share it.
+default. Review the ZIP before you share it with anyone.
 
 ## Advanced options
 

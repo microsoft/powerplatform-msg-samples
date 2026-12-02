@@ -93,7 +93,7 @@ The coverage report still lists what that leaves out.
 | **Cutover** | 1. Final sync. 2. Org settings (applied, then verified). 3. Reconciliation and coverage GO/NO-GO. 4. Autonumber seeds. 5. Automation solution (flows bound to connection references, imported off; `AutomationSettingsFile` supplies connections), then flows, connection references, and environment variables are added to your solutions. 6. Flow owners. Stops at the first failed gate; nothing after the final sync is changed. `-AcceptDifferences` continues past a NO-GO (logged). |
 | **VirtualTables** | Enables the same Finance and operations virtual tables as the source (or `VirtualTableListFile`). |
 | **Single steps** | `Settings [-Apply]`, `Package`, `Deploy [-Solutions a,b]`, `Security`, `Compare`, `AutoNumberSeeds`, `Automation`, `FlowOwners`. |
-| **SupportBundle** | Zips everything needed to troubleshoot into one file. See [Troubleshooting and support](#troubleshooting-and-support). |
+| **SupportBundle** | Zips everything needed to troubleshoot into one file. See [Troubleshooting](#troubleshooting). |
 
 Common options: `-ConfigFile <path>` (default `.\migration.config.psd1`), `-StateFolder <path>`, `-Tables a,b`
 (override the data scope), and `-TokenCommand`.
@@ -166,22 +166,23 @@ New-AdminPowerAppEnvironment -DisplayName "<name>" -LocationName "UnitedStates" 
 
 The template name is `D365_PowerFrameworkTemplate` (not `D365_PowerFramework`).
 
-## Troubleshooting and support
+## Troubleshooting
 
 1. If the script won't start or stops before signing in, run `-Phase Preflight` and fix the FAIL lines.
 2. Read the last lines of the run's log (the path is printed at the end of every run). They say what stopped the run
    and which file to look at (failures, held deletes, target-only rows, security gaps, or the reconciliation report).
 3. Fix the cause and run the same command again. Every phase is safe to repeat.
-4. To get help, run `.\Invoke-DataverseMigration.ps1 -Phase SupportBundle` and send the `support-bundle-<time>.zip` it
-   creates in the state folder. It doesn't connect to Dataverse, so it works even when sign-in or the network is the
-   problem. Use `-StateFolder` or `-ConfigFile` if you keep them somewhere else.
+4. To collect everything for troubleshooting in one file (for example, to share with your implementation partner), run
+   `.\Invoke-DataverseMigration.ps1 -Phase SupportBundle`. It creates `support-bundle-<time>.zip` in the state folder.
+   It doesn't connect to Dataverse, so it works even when sign-in or the network is the problem. Use `-StateFolder` or
+   `-ConfigFile` if you keep them somewhere else.
 
 The bundle has every run log, step log, and transcript; all CSV reports; reconciliation reports; `sync-state.json`; the
 settings file; `diagnostics.txt` (toolkit version, script SHA-256, PowerShell, OS, Power Platform CLI version, and file
 list); and `preflight.txt` (the computer checks, without network). It runs in Windows PowerShell 5.1 too.
 
 It contains organization URLs, record IDs, user names, and Dataverse error messages. It contains no passwords, tokens,
-record contents, or solution files. Review it before you send it.
+record contents, or solution files. Review it before you share it.
 
 ## Safety and reruns
 
