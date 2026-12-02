@@ -1,0 +1,104 @@
+# =====================================================================================
+# FnO-Release: promote one FnO-Build artifact Test -> Pre-production -> Production
+#
+# Each environment gets:  Deploy (pac package deploy --package-type erp via FnoAlm.psm1)
+#                         Monitor jobs (only if the deployment outlasts the deploy job's wait)
+#                         Verify (Dataverse async operation + Power Platform API F&O version)
+#                         Sign-off (post-deployment approval on the <env>-Signoff ADO environment)
+# The next environment starts only after the previous one is signed off.
+#
+# On a self-hosted agent the deploy job waits for the whole deployment,
+# including the full database sync of a Release package (about 70 minutes). Microsoft-hosted jobs
+# stop at 60 minutes, so on 'Azure Pipelines' the deploy job hands off to monitor jobs after
+# maxWaitMinutes.
+# =====================================================================================
+
+trigger: none
+pr: none
+
+resources:
+  pipelines:
+    - pipeline: build
+      source: FnO-Build
+      trigger: none
+
+parameters:
+  - name: releaseType
+    displayName: Package release type (sandbox and production environments require Release)
+    type: string
+    default: Release
+    values: [Release, Dev]
+  - name: pacVersion
+    displayName: PAC CLI version (.NET Framework build; downloaded from nuget.org on Microsoft-hosted agents)
+    type: string
+    default: '2.12.2'
+  - name: agentPool
+    displayName: Agent pool
+    type: string
+    default: 'Azure Pipelines'
+    values: ['Azure Pipelines', 'Default']
+  - name: localPacPath
+    displayName: pac.exe on a self-hosted agent (used only when agentPool is not 'Azure Pipelines')
+    type: string
+    default: 'C:\PacCli\Microsoft.PowerApps.CLI.2.12.2\tools\pac.exe'
+  - name: maxWaitMinutes
+    displayName: Self-hosted only, minutes the deploy job waits for the deployment (Microsoft-hosted agents hand off after 45)
+    type: number
+    default: 230
+
+variables:
+  - template: templates/fno-variables.yml
+
+stages:
+  - template: templates/deploy-stage.yml
+    parameters:
+      name: Test
+      displayName: 'Test'
+      adoEnvironment: FnO-Test
+      signoffEnvironment: FnO-Test-Signoff
+      environmentUrl: $(testEnvironmentUrl)
+      environmentId: $(testEnvironmentId)
+      serviceConnectionId: $(testServiceConnectionId)
+      dependsOn: []
+      agentPool: ${{ parameters.agentPool }}
+      localPacPath: ${{ parameters.localPacPath }}
+      pacVersion: ${{ parameters.pacVersion }}
+      releaseType: ${{ parameters.releaseType }}
+      maxWaitMinutes: ${{ parameters.maxWaitMinutes }}
+
+  - template: templates/deploy-stage.yml
+    parameters:
+      name: PreProd
+      displayName: 'Pre-production'
+      adoEnvironment: FnO-PreProd
+      signoffEnvironment: FnO-PreProd-Signoff
+      environmentUrl: $(preprodEnvironmentUrl)
+      environmentId: $(preprodEnvironmentId)
+      serviceConnectionId: $(preprodServiceConnectionId)
+      dependsOn: [Signoff_Test]
+      agentPool: ${{ parameters.agentPool }}
+      localPacPath: ${{ parameters.localPacPath }}
+      pacVersion: ${{ parameters.pacVersion }}
+      releaseType: ${{ parameters.releaseType }}
+      maxWaitMinutes: ${{ parameters.maxWaitMinutes }}
+
+  - template: templates/deploy-stage.yml
+    parameters:
+      name: Prod
+      displayName: 'Production'
+      adoEnvironment: FnO-Prod
+      signoffEnvironment: FnO-Prod-Signoff
+      environmentUrl: $(prodEnvironmentUrl)
+      environmentId: $(prodEnvironmentId)
+      serviceConnectionId: $(prodServiceConnectionId)
+      dependsOn: [Signoff_PreProd]
+      agentPool: ${{ parameters.agentPool }}
+      localPacPath: ${{ parameters.localPacPath }}
+      pacVersion: ${{ parameters.pacVersion }}
+      releaseType: ${{ parameters.releaseType }}
+      maxWaitMinutes: ${{ parameters.maxWaitMinutes }}
+
+  # Cross-tenant targets added from the FnO ALM Dashboard. The dashboard rewrites everything between
+  # these markers, and Reset demo empties it, so keep hand edits outside the block.
+  # >>> fno-alm-dashboard targets >>>
+  # <<< fno-alm-dashboard targets <<<

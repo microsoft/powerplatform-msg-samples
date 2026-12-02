@@ -1,0 +1,24 @@
+# Shared settings for the FnO-Build and FnO-Release pipelines. Replace every <placeholder>.
+# Each target maps an Azure DevOps environment to a Power Platform environment and the
+# workload identity federation (WIF) service connection that can deploy to it.
+variables:
+  tenantId: '<tenant-id>'
+  # App registration behind the PowerPlatform-* WIF service connections (an application user in each environment).
+  deployAppId: '<deploy-app-client-id>'
+
+  testEnvironmentUrl: 'https://<test-org>.crm.dynamics.com'
+  testEnvironmentId: '<test-environment-id>'
+  testServiceConnectionId: '<powerplatform-test-service-connection-id>'
+
+  preprodEnvironmentUrl: 'https://<preprod-org>.crm.dynamics.com'
+  preprodEnvironmentId: '<preprod-environment-id>'
+  preprodServiceConnectionId: '<powerplatform-preprod-service-connection-id>'
+
+  prodEnvironmentUrl: 'https://<prod-org>.crm.dynamics.com'
+  prodEnvironmentId: '<prod-environment-id>'
+  prodServiceConnectionId: '<powerplatform-prod-service-connection-id>'
+
+  # Only for packageSource: Feed. An Azure Artifacts feed that holds the X++ compiler and reference packages.
+  xppFeedUrl: 'https://pkgs.dev.azure.com/<organization>/_packaging/<feed>/nuget/v3/index.json'
+
+  modulePath: '$(Build.SourcesDirectory)/fno-alm/scripts/FnoAlm.psm1'

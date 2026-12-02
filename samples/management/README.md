@@ -4,7 +4,9 @@ Environments, lifecycle operations, ALM, and capacity.
 
 ## Samples
 
-_No samples yet. Check back soon._
+| Sample | Tech | What it shows |
+| --- | --- | --- |
+| [Finance and operations ALM dashboard](csharp-sdk/fno-alm-dashboard/README.md) | C# SDK | Versions, health, and maintenance for every Finance and operations environment, gated by RBAC, plus unified package releases in Azure DevOps |
 
 ## Planned samples
 
