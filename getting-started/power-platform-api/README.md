@@ -1,7 +1,7 @@
 # Getting started with the Power Platform API
 
 The [Power Platform API](https://learn.microsoft.com/rest/api/power-platform/) is the single, public API for administering Power Platform:
-environments, governance policies, security, licensing, and more. The SDKs, PAC CLI, and the
+environments, governance policies, security, licensing, and more. The SDKs, the Power Platform CLI, and the
 Power Platform for Admins V2 connector are all generated from it, so what you learn here works everywhere.
 Read the [programmability overview](https://learn.microsoft.com/power-platform/admin/programmability-extensibility-overview) for the bigger picture.
 
@@ -11,7 +11,7 @@ Read the [programmability overview](https://learn.microsoft.com/power-platform/a
 | --- | --- | --- |
 | **C# SDK** | .NET apps, services, and Azure Functions | [csharp-sdk](csharp-sdk/README.md) |
 | **Python SDK** | Scripts, notebooks, and data work | [python-sdk](python-sdk/README.md) |
-| **PAC CLI** | Command-line admins and CI/CD pipelines | [pac-cli](pac-cli/README.md) |
+| **Power Platform CLI** | Command-line admins and CI/CD pipelines | [pac-cli](pac-cli/README.md) |
 | **AdminV2 connector** | Low-code automation in Power Automate and Logic Apps | [adminv2-connector](adminv2-connector/README.md) |
 
 Each path has the same four steps:
@@ -41,7 +41,7 @@ Each path has the same four steps:
 - **Delegated permissions for users, RBAC roles for service principals.** The API uses delegated permissions
   for signed-in users. A service principal doesn't use application permissions; instead,
   [assign it an RBAC role](https://learn.microsoft.com/power-platform/admin/programmability-tutorial-rbac-role-assignment) such as Reader or Contributor at the tenant, environment group, or environment scope.
-- **Always pass an `api-version`.** These samples use `2024-10-01`. The SDKs and PAC CLI set it for you
+- **Always pass an `api-version`.** These samples use `2024-10-01`. The SDKs and the Power Platform CLI set it for you
   when you don't.
 
 > [!NOTE]

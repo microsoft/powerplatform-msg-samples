@@ -1,4 +1,4 @@
-# 04 · Track long-running operations with PAC CLI
+# 04 · Track long-running operations with the Power Platform CLI
 
 Environment lifecycle actions such as copy, reset, and restore run in the background. Track them through the
 environment's operations.

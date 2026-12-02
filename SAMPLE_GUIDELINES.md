@@ -1,16 +1,20 @@
 # Sample guidelines
 
-These house rules keep every sample consistent, safe to publish, and easy to follow. Reviewers use them, and the
-pull request checklist and CI enforce most of them.
+These house rules are for the maintainers who write samples on the Power Platform product team. They keep every
+sample consistent, safe to publish, and easy to follow. Reviewers use them, and the pull request checklist and CI
+enforce most of them.
 
 ## House rules
 
-1. **Use only the global endpoint.** Every call goes to `https://api.powerplatform.com`. Never call tenant-specific or
-   environment-specific hosts. They aren't public or supported. Address an environment by putting its ID in
-   the request path, for example `https://api.powerplatform.com/environmentmanagement/environments/{environmentId}`.
+1. **Use only the global Power Platform API endpoint.** When a sample calls the Power Platform API, every call goes
+   to `https://api.powerplatform.com`. Never call tenant-specific or environment-specific hosts. They aren't public or
+   supported. Address an environment by putting its ID in the request path, for example
+   `https://api.powerplatform.com/environmentmanagement/environments/{environmentId}`.
    The `host-check` workflow fails any pull request that adds another Power Platform API host.
-2. **Use public, documented APIs only.** Pin an `api-version` (for example `2024-10-01`) and link to the
-   operation's page in the [Power Platform API reference](https://learn.microsoft.com/rest/api/power-platform/).
+2. **Use public, documented capabilities only.** For the Power Platform API, pin an `api-version` (for example
+   `2024-10-01`) and link to the operation's page in the
+   [Power Platform API reference](https://learn.microsoft.com/rest/api/power-platform/). For other tools, link to
+   their official documentation.
 3. **Never commit secrets or real identifiers.** No client secrets, tokens, certificates, tenant IDs, environment
    IDs, user names, or internal or test endpoints. Read configuration from environment variables or user secrets,
    and ship placeholders (for example `.env.example`).
@@ -38,7 +42,7 @@ Copy this into `README.md` for every new sample.
 | | |
 | --- | --- |
 | **Area** | Governance / Security / Management |
-| **Tech** | C# SDK / Python SDK / PAC CLI / AdminV2 connector / ... |
+| **Tech** | C# SDK / Python SDK / Power Platform CLI / AdminV2 connector / ... |
 | **APIs used** | [Operation name](link to the API reference) |
 | **Required permissions** | `Namespace.Resource.Action`, or RBAC role `<role>` |
 | **Level** | Beginner / Intermediate / Advanced |

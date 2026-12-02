@@ -1,0 +1,35 @@
+name: Sample request
+description: Ask for a sample we don't have yet.
+title: "[Sample request]: "
+labels: ["sample-request"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the idea! The Power Platform product team reviews requests to decide which samples to build next.
+        We don't accept pull requests from the community, so describe what you need here.
+  - type: textarea
+    id: outcome
+    attributes:
+      label: What do you want to do?
+      description: Describe the admin task or outcome, such as "Find every environment without a connector policy."
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options: [Governance, Security, Management, Not sure]
+    validations:
+      required: true
+  - type: dropdown
+    id: tech
+    attributes:
+      label: Preferred tech
+      multiple: true
+      options: [C# SDK, Python SDK, Power Platform CLI, AdminV2 connector, PowerShell, TypeScript, Code apps, Managed apps, Power Automate, Copilot Studio, No preference]
+  - type: textarea
+    id: today
+    attributes:
+      label: How do you do this today?
+      description: Optional. Any workaround, script, or manual steps you use now.

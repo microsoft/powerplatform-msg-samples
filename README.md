@@ -1,10 +1,12 @@
 # Power Platform Manage, Secure, and Govern samples
 
-Ready-to-run samples that show administrators and developers how to **manage**, **secure**, and **govern**
-Microsoft Power Platform at scale with the [Power Platform API](https://learn.microsoft.com/rest/api/power-platform/) and the tools built on it.
+Ready-to-run samples from the Microsoft Power Platform product team that show administrators and developers how to
+**manage**, **secure**, and **govern** Power Platform at scale, using tools like the
+[Power Platform API](https://learn.microsoft.com/rest/api/power-platform/), its SDKs, the Power Platform CLI,
+and Power Automate.
 
-Every sample in this repository calls the public Power Platform API on its global endpoint,
-`https://api.powerplatform.com`, using documented operations and API versions.
+Every sample uses public, documented capabilities. Samples that call the Power Platform API use only its global
+endpoint, `https://api.powerplatform.com`.
 
 > [!NOTE]
 > Samples in this repository are provided as-is, without warranty of any kind, and aren't supported Microsoft products.
@@ -13,18 +15,19 @@ Every sample in this repository calls the public Power Platform API on its globa
 ## Start here
 
 New to the Power Platform API? Pick the tool you know best and work through the four steps in
-[getting-started](getting-started/power-platform-api/README.md). Each step builds on the one before it.
+[getting-started](getting-started/power-platform-api/README.md). Each step builds on the one before it, and the
+samples assume you've finished step 01.
 
 | Tool | Best for | Start |
 | --- | --- | --- |
 | **C# SDK** [![NuGet](https://img.shields.io/nuget/v/Microsoft.PowerPlatform.Management?label=NuGet&logo=nuget)](https://www.nuget.org/packages/Microsoft.PowerPlatform.Management) | .NET apps, services, and Azure Functions | [csharp-sdk](getting-started/power-platform-api/csharp-sdk/README.md) |
 | **Python SDK** [![PyPI](https://img.shields.io/pypi/v/powerplatform-management?label=PyPI&logo=pypi&logoColor=white)](https://pypi.org/project/powerplatform-management/) | Scripts, notebooks, and data work | [python-sdk](getting-started/power-platform-api/python-sdk/README.md) |
-| **PAC CLI** | Command-line admins and CI/CD pipelines | [pac-cli](getting-started/power-platform-api/pac-cli/README.md) |
+| **Power Platform CLI** | Command-line admins and CI/CD pipelines | [pac-cli](getting-started/power-platform-api/pac-cli/README.md) |
 | **Power Platform for Admins V2 connector** | Low-code automation in Power Automate and Logic Apps | [adminv2-connector](getting-started/power-platform-api/adminv2-connector/README.md) |
 
 ## Samples by area
 
-Once you can authenticate and make a call, browse samples by the job you need to do.
+Browse samples by the job you need to do. Within each area, samples are grouped by tech.
 
 | Area | What you'll find |
 | --- | --- |
@@ -44,10 +47,15 @@ samples/
     <tech>/<sample-name>/
 ```
 
-## Contributing
+## Feedback and sample requests
 
-We welcome contributions. Read [CONTRIBUTING.md](CONTRIBUTING.md) and the
-[sample guidelines](SAMPLE_GUIDELINES.md) before you open a pull request.
+The Power Platform product team maintains these samples, and we don't accept pull requests from the community.
+We'd love your feedback, though:
+
+- **Something doesn't work?** [Report a sample bug](https://github.com/microsoft/powerplatform-msg-samples/issues/new?template=sample-bug.yml).
+- **Want a sample we don't have?** [Request a sample](https://github.com/microsoft/powerplatform-msg-samples/issues/new?template=sample-request.yml).
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for details. To report a security vulnerability, follow [SECURITY.md](SECURITY.md).
 
 ## Trademarks
 

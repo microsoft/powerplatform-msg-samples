@@ -4,12 +4,12 @@ Environments, lifecycle operations, ALM, and capacity.
 
 ## Samples
 
-_No samples yet._ Organize new samples as `samples/management/<tech>/<sample-name>/`.
+_No samples yet. Check back soon._
 
-## Ideas we'd like to see
+## Planned samples
 
 - Create a sandbox environment and wait for it to be ready
 - Copy production to a sandbox on a schedule
 - Report capacity consumption by environment
 
-Pick one, or propose your own with a [new sample proposal](../../CONTRIBUTING.md#how-to-add-a-sample).
+Want one of these sooner, or something else? [Request a sample](https://github.com/microsoft/powerplatform-msg-samples/issues/new?template=sample-request.yml).

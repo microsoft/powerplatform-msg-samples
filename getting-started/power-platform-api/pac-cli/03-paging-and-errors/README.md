@@ -1,4 +1,4 @@
-# 03 · Page through results and handle errors with PAC CLI
+# 03 · Page through results and handle errors with the Power Platform CLI
 
 ## Paging
 
@@ -16,7 +16,7 @@ do {
 
 ## Errors in scripts
 
-PAC CLI writes errors to the console and returns a non-zero exit code. Check it after each command:
+The Power Platform CLI writes errors to the console and returns a non-zero exit code. Check it after each command:
 
 ```powershell
 pac environment-management get-environment-by-id-for-user --environment-id 00000000-0000-0000-0000-000000000000

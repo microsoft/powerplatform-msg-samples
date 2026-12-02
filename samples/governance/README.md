@@ -4,12 +4,12 @@ Connector policies, resource inventory, tenant settings, and compliance reportin
 
 ## Samples
 
-_No samples yet._ Organize new samples as `samples/governance/<tech>/<sample-name>/`.
+_No samples yet. Check back soon._
 
-## Ideas we'd like to see
+## Planned samples
 
 - List advanced connector policies and where they're assigned
 - Export a tenant-wide connector inventory
 - Report environments that aren't covered by a connector policy
 
-Pick one, or propose your own with a [new sample proposal](../../CONTRIBUTING.md#how-to-add-a-sample).
+Want one of these sooner, or something else? [Request a sample](https://github.com/microsoft/powerplatform-msg-samples/issues/new?template=sample-request.yml).

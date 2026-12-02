@@ -1,6 +1,6 @@
-# 01 · Authenticate with PAC CLI
+# 01 · Authenticate with the Power Platform CLI
 
-PAC CLI stores sign-ins as **auth profiles** and uses the active one for every command.
+The Power Platform CLI stores sign-ins as **auth profiles** and uses the active one for every command.
 
 ## Interactive sign-in
 

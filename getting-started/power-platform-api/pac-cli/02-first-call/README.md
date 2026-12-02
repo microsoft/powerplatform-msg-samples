@@ -1,4 +1,4 @@
-# 02 · Make your first call with PAC CLI
+# 02 · Make your first call with the Power Platform CLI
 
 | | |
 | --- | --- |

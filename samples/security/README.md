@@ -4,12 +4,12 @@ Role-based access control, role assignments, identity, and network controls.
 
 ## Samples
 
-_No samples yet._ Organize new samples as `samples/security/<tech>/<sample-name>/`.
+_No samples yet. Check back soon._
 
-## Ideas we'd like to see
+## Planned samples
 
 - Assign an RBAC role to a service principal at environment group scope
 - Audit role assignments across the tenant
 - Review an environment's IP firewall settings
 
-Pick one, or propose your own with a [new sample proposal](../../CONTRIBUTING.md#how-to-add-a-sample).
+Want one of these sooner, or something else? [Request a sample](https://github.com/microsoft/powerplatform-msg-samples/issues/new?template=sample-request.yml).

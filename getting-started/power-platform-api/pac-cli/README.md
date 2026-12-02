@@ -1,6 +1,10 @@
-# Get started with PAC CLI
+# Get started with the Power Platform CLI
 
-The [Power Platform CLI](https://learn.microsoft.com/power-platform/developer/cli/introduction) (PAC CLI) includes command groups generated from the Power Platform API,
+[![NuGet version](https://img.shields.io/nuget/v/Microsoft.PowerApps.CLI.Tool?label=NuGet&logo=nuget)](https://www.nuget.org/packages/Microsoft.PowerApps.CLI.Tool)
+[![NuGet downloads](https://img.shields.io/nuget/dt/Microsoft.PowerApps.CLI.Tool?label=downloads&logo=nuget)](https://www.nuget.org/packages/Microsoft.PowerApps.CLI.Tool)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](../../../LICENSE)
+
+The [Power Platform CLI](https://learn.microsoft.com/power-platform/developer/cli/introduction) (`pac`) includes command groups generated from the Power Platform API,
 such as `pac environment-management`, `pac governance`, and `pac authorization`.
 
 | Step | What you'll do |
@@ -12,7 +16,14 @@ such as `pac environment-management`, `pac governance`, and `pac authorization`.
 
 ## Prerequisites
 
-- [Install PAC CLI](https://learn.microsoft.com/power-platform/developer/cli/introduction) and update it to the latest version
+- Install the Power Platform CLI. The cross-platform way is the .NET tool from NuGet:
+
+  ```powershell
+  dotnet tool install --global Microsoft.PowerApps.CLI.Tool
+  dotnet tool update --global Microsoft.PowerApps.CLI.Tool   # to update later
+  ```
+
+  For other options, such as the Windows installer or Visual Studio Code extension, see [Install the Power Platform CLI](https://learn.microsoft.com/power-platform/developer/cli/introduction#install-microsoft-power-platform-cli).
 - For service principals: an app registration from [Before you start](../README.md#before-you-start)
 
 > [!NOTE]
