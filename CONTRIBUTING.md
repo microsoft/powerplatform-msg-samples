@@ -18,7 +18,7 @@ contact [opencode@microsoft.com](mailto:opencode@microsoft.com) with any additio
 
 ## How to add a sample
 
-1. **Propose it.** Open a [new sample proposal](../../issues/new?template=new-sample-proposal.yml) so we can agree on scope and placement.
+1. **Propose it.** Open a [new sample proposal](https://github.com/microsoft/powerplatform-msg-samples/issues/new?template=new-sample-proposal.yml) so we can agree on scope and placement.
 2. **Pick the location.** Samples live in `samples/<area>/<tech>/<sample-name>/`, where
    - `<area>` is `governance`, `security`, or `management`
    - `<tech>` is one of `csharp-sdk`, `python-sdk`, `pac-cli`, `adminv2-connector`, `powershell`, `typescript`, `code-apps`, `managed-apps`, `power-automate`, or `copilot-studio`
@@ -29,5 +29,5 @@ contact [opencode@microsoft.com](mailto:opencode@microsoft.com) with any additio
 
 ## Reporting problems
 
-Found a bug in a sample? Open a [sample bug](../../issues/new?template=sample-bug.yml).
+Found a bug in a sample? Open a [sample bug](https://github.com/microsoft/powerplatform-msg-samples/issues/new?template=sample-bug.yml).
 For security issues, follow [SECURITY.md](SECURITY.md) instead.
