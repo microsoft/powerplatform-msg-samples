@@ -11,14 +11,14 @@ metadata.
 | **APIs used** | [Dataverse Web API](https://learn.microsoft.com/power-apps/developer/data-platform/webapi/overview) (read only), Power Platform API resource query through `pac resource-query` (optional) |
 | **Required permissions** | **System Administrator** in the Dataverse environment. Optional: Power Platform admin, for the app, flow, and agent inventory. |
 | **Level** | Beginner |
-| **Version** | 1.4.0 |
+| **Version** | 1.4.1 |
 
 Use it to scope a Standard-to-Full schema migration: what you have, what's custom, and what needs attention. To run the migration itself, use the
 [Dataverse migration toolkit](../dataverse-migration-toolkit/README.md).
 
 ## Download
 
-Download `dataverse-migration-diagnostics-v1.4.0.zip` from this repository's
+Download `dataverse-migration-diagnostics-v1.4.1.zip` from this repository's
 [Releases](https://github.com/microsoft/powerplatform-msg-samples/releases), and extract it to a folder. Or copy this
 folder.
 
@@ -148,6 +148,7 @@ roles the collector requires (System Administrator is recommended).
 
 | Version | Changes |
 | --- | --- |
+| 1.4.1 | Messages no longer ask you to send files to Microsoft. The preflight hint, the HTML report's schema-type note, and the bundle's READ-ME-FIRST.txt now say what to fix, or to review the files before you share them with anyone. |
 | 1.4.0 | Works on locked-down and damaged PowerShell installs, or says exactly why it can't: no longer needs `Get-FileHash`, `Import-PowerShellDataFile`, or `Compress-Archive`; uses Windows PowerShell's own modules when PowerShell 7's are on `PSModulePath`; loads core modules itself when autoloading is off; stops clearly in Constrained Language mode. New `-Preflight` check. A manifest or ZIP failure no longer discards a finished collection. |
 
 > [!NOTE]

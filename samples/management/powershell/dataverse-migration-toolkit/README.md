@@ -13,14 +13,14 @@ Everything is in one script, `Invoke-DataverseMigration.ps1`, driven by one sett
 | **APIs used** | [Dataverse Web API](https://learn.microsoft.com/power-apps/developer/data-platform/webapi/overview), Power Platform CLI solution commands, Power Platform admin API (adding users to the target) |
 | **Required permissions** | **System Administrator** in both environments, with the *Bypass custom business logic* privilege |
 | **Level** | Advanced |
-| **Version** | 1.4 |
+| **Version** | 1.4.1 |
 
 Before you start, run the [Dataverse migration diagnostics](../dataverse-migration-diagnostics/README.md) to inventory
 the source environment.
 
 ## Download
 
-Download `dataverse-migration-toolkit-v1.4.zip` from this repository's
+Download `dataverse-migration-toolkit-v1.4.1.zip` from this repository's
 [Releases](https://github.com/microsoft/powerplatform-msg-samples/releases), and extract it to a folder. Or copy this
 folder.
 
@@ -244,6 +244,7 @@ them. Managed solutions you don't have the .zip for are listed as "not in target
 
 | Version | Changes |
 | --- | --- |
+| 1.4.1 | Messages no longer ask you to send the support bundle to Microsoft. The SupportBundle help, the message after a bundle is created, and the hint when a phase stops describe it as one file for troubleshooting that you review before you share it. |
 | 1.4 | Runs on locked-down and damaged PowerShell installs, or says exactly why it can't. New `-Phase Preflight`. No longer needs `Get-FileHash`, `Import-PowerShellDataFile`, or `Compress-Archive` (they go missing when Windows PowerShell loads PowerShell 7's modules, or their module files are blocked); loads the core modules itself when autoloading is off or `PSModulePath` is wrong; stops with a clear message in Constrained Language mode. Preflight, Init, and SupportBundle run in Windows PowerShell 5.1, and other phases switch to PowerShell 7.4 or later by themselves (installed, or portable in a `pwsh` folder). Support bundles include `preflight.txt`. Fix: Compare, Sync, and Cutover stopped with "The property 'Sum' cannot be found" when the tables in scope had no notes or shares. |
 | 1.3 | Nothing hard-coded: every run finds your unmanaged solutions and publishers in the source; packages everything in your solutions and everything with your publishers' prefixes (plus `Prefixes`), your custom security roles, and all unmanaged processes (classic workflows were skipped before because they have no unique name), your columns, relationships, forms, and views on Microsoft tables, and web resources; and copies data for every custom table with those prefixes (plus `TablePrefixes`). Your solutions are recreated in the target. New coverage report, part of the cutover GO/NO-GO gate. Sync and reconciliation report source columns missing in the target (they were skipped silently). Sync skips tables that aren't in the target yet instead of stopping. New settings: `DiscoverCustomizations`, `ExcludeSolutions`, `ExcludePrefixes`, `ExcludeComponents`, `ExcludeTables`; `Prefixes`, `TablePrefixes`, and `Roles` are now optional extras. |
 | 1.2 | One script (`Invoke-DataverseMigration.ps1`) and one settings file instead of seven scripts and a module; phases Init, Prepare, Sync, Cutover, and VirtualTables with built-in reconciliation and a cutover GO/NO-GO gate; one sign-in per run; exit codes for scheduling; a transcript and fatal-error capture for every run; `-Phase SupportBundle`. Fixes: a sync run for fewer tables than before no longer touches notes and shares of the other tables; note count differences fail reconciliation. |
