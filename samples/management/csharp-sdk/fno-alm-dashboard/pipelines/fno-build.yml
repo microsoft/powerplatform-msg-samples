@@ -1,0 +1,160 @@
+# =====================================================================================
+# FnO-Build: compile X++ into a unified package with PAC CLI
+#
+#   1. Use the PAC CLI (.NET Framework build) installed on the agent  Install-PacCli
+#   2. Restore the official X++ compiler + reference NuGet packages   Restore-XppBuildPackages
+#   3. Register them as a slim X++ SDK for PAC                         Register-XppSdk
+#   4. pac package compile --package-type erp                          Invoke-XppCompile
+#   5. Publish the unified package + build manifest                   PublishPipelineArtifact
+#
+# Runs on a Microsoft-hosted agent by default, which downloads the Power Platform CLI from nuget.org.
+# Choose 'Default' to run on a self-hosted agent pool instead (Windows PowerShell 5.1, pac.exe from
+# localPacPath, X++ packages cached in the agent's tools folder).
+#
+# Every step is a PowerShell wrapper in fno-alm/scripts/FnoAlm.psm1. No secrets: the
+# reference environment is reached through a workload identity federation service connection.
+# =====================================================================================
+
+name: 1.0.$(Date:yyMMdd)$(Rev:.r)
+
+trigger: none
+pr: none
+
+parameters:
+  - name: appVersion
+    displayName: Finance and Operations build to compile against
+    type: string
+    default: '10.0.2645.136'
+  - name: pacVersion
+    displayName: PAC CLI version (.NET Framework build; downloaded from nuget.org on Microsoft-hosted agents)
+    type: string
+    default: '2.12.2'
+  - name: packageSource
+    displayName: X++ build packages source
+    type: string
+    default: Feed
+    values: [Feed, DevTools]
+  - name: agentPool
+    displayName: Agent pool
+    type: string
+    default: 'Azure Pipelines'
+    values: ['Azure Pipelines', 'Default']
+  - name: localPacPath
+    displayName: pac.exe on a self-hosted agent (used only when agentPool is not 'Azure Pipelines')
+    type: string
+    default: 'C:\PacCli\Microsoft.PowerApps.CLI.2.12.2\tools\pac.exe'
+
+variables:
+  - template: templates/fno-variables.yml
+  - name: xppPlatformVersion
+    value: '7.0.7996.119'
+
+jobs:
+  - job: Build
+    displayName: 'Compile X++ into a unified package'
+    timeoutInMinutes: 60
+    pool:
+      ${{ if eq(parameters.agentPool, 'Azure Pipelines') }}:
+        vmImage: windows-latest
+      ${{ else }}:
+        name: ${{ parameters.agentPool }}
+    steps:
+      - checkout: self
+        fetchDepth: 1
+        clean: true
+
+      # Declares the WIF service connection for this stage so the PowerShell wrappers can request its
+      # federated token. Azure DevOps resolves service connection references when the run is planned;
+      # this step never executes.
+      - task: PowerPlatformWhoAmI@2
+        displayName: 'Declare service connection: PowerPlatform-Test'
+        condition: false
+        inputs:
+          authenticationType: PowerPlatformSPN
+          PowerPlatformSPN: $(testServiceConnectionId)
+
+      - task: PowerShell@2
+        displayName: 'PAC CLI: install ${{ parameters.pacVersion }} (.NET Framework)'
+        inputs:
+          pwsh: ${{ eq(parameters.agentPool, 'Azure Pipelines') }}
+          targetType: inline
+          script: |
+            Import-Module '$(modulePath)'
+            $local = if ('${{ parameters.agentPool }}' -ne 'Azure Pipelines') { '${{ parameters.localPacPath }}' } else { '' }
+            Install-PacCli -Version '${{ parameters.pacVersion }}' -LocalPacPath $local | Out-Null
+
+      - ${{ if eq(parameters.packageSource, 'Feed') }}:
+          - task: NuGetAuthenticate@1
+            displayName: 'Authenticate to the X++ packages feed'
+
+      - task: PowerShell@2
+        displayName: 'Restore X++ build packages (${{ parameters.appVersion }}) and register the SDK'
+        env:
+          SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+        inputs:
+          pwsh: ${{ eq(parameters.agentPool, 'Azure Pipelines') }}
+          targetType: inline
+          script: |
+            Import-Module '$(modulePath)'
+            # The tools folder persists on a self-hosted agent, so packages download once per F&O build.
+            $restore = @{
+              AppVersion  = '${{ parameters.appVersion }}'
+              Destination = '$(Agent.ToolsDirectory)\xpp-packages\${{ parameters.appVersion }}'
+              Source      = '${{ parameters.packageSource }}'
+            }
+            if ($restore.Source -eq 'DevTools') {
+              # The developer tools service accepts a Dataverse token for any F&O-linked environment.
+              $restore.DataverseUrl = '$(testEnvironmentUrl)'
+              $restore.AccessToken  = Get-FederatedAccessToken -ServiceConnectionId '$(testServiceConnectionId)' `
+                -TenantId '$(tenantId)' -ApplicationId '$(deployAppId)' -Scope '$(testEnvironmentUrl)//.default'
+            } else {
+              $restore.FeedUrl = '$(xppFeedUrl)'
+              $restore.PlatformVersion = '$(xppPlatformVersion)'
+            }
+            $packages = Restore-XppBuildPackages @restore
+            Register-XppSdk -AppVersion '${{ parameters.appVersion }}' -RestoredPackages $packages -SdkRoot '$(Agent.ToolsDirectory)\xpp-sdk\${{ parameters.appVersion }}' | Out-Null
+
+      - task: PowerShell@2
+        name: compile
+        displayName: 'pac package compile --package-type erp'
+        inputs:
+          pwsh: ${{ eq(parameters.agentPool, 'Azure Pipelines') }}
+          targetType: inline
+          script: |
+            Import-Module '$(modulePath)'
+            $root = '$(Build.SourcesDirectory)'
+            $config = Get-Content (Join-Path $root '.erp/xpp.json') -Raw | ConvertFrom-Json
+            $sourceRoot = Join-Path $root $config.sourceRoot
+            foreach ($model in $config.models) {
+              Set-XppModelVersion -DescriptorPath (Join-Path $sourceRoot "$model/Descriptor/$model.xml") -Version '$(Build.BuildNumber)'
+            }
+            $out = '$(Build.ArtifactStagingDirectory)\UnifiedPackage'
+            $zips = Invoke-XppCompile -SolutionRoot $root -AppVersion '${{ parameters.appVersion }}' -OutputDirectory $out
+
+            $manifest = [ordered]@{
+              buildNumber   = '$(Build.BuildNumber)'
+              buildId       = $(Build.BuildId)
+              sourceBranch  = '$(Build.SourceBranch)'
+              sourceVersion = '$(Build.SourceVersion)'
+              requestedFor  = '$(Build.RequestedFor)'
+              appVersion    = '${{ parameters.appVersion }}'
+              pacVersion    = $env:PAC_VERSION
+              packageSource = '${{ parameters.packageSource }}'
+              createdOn     = (Get-Date).ToUniversalTime().ToString('o')
+              models        = @($zips | ForEach-Object {
+                $name = $_.Name -replace '_1_0_0_1_managed\.zip$', ''
+                [ordered]@{ model = $name; version = '$(Build.BuildNumber)'; package = $_.Name; bytes = $_.Length; sha256 = (Get-FileHash $_.FullName -Algorithm SHA256).Hash }
+              })
+            }
+            $manifestPath = Join-Path $out 'build-manifest.json'
+            Write-Utf8File -Path $manifestPath -Text ($manifest | ConvertTo-Json -Depth 5)
+            Get-Content $manifestPath
+            Add-BuildTag 'fno-unified-package'
+            Add-BuildTag "app-${{ parameters.appVersion }}"
+            foreach ($m in $config.models) { Add-BuildTag "model-$m" }
+
+      - task: PublishPipelineArtifact@1
+        displayName: 'Publish UnifiedPackage artifact'
+        inputs:
+          targetPath: '$(Build.ArtifactStagingDirectory)\UnifiedPackage'
+          artifact: UnifiedPackage

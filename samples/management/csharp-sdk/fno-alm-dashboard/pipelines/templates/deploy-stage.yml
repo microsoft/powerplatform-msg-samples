@@ -1,0 +1,215 @@
+# One target environment: deploy, verify, then a post-deployment approval gate before the next
+# environment can start. Monitor jobs pick up a deployment that outlasts the deploy job's wait
+# (always the case for Release packages on Microsoft-hosted agents, which stop jobs at 60 minutes).
+parameters:
+  - name: name                # short id used in stage names, e.g. Test
+    type: string
+  - name: displayName
+    type: string
+  - name: adoEnvironment      # Azure DevOps environment for the deployment (deployment history)
+    type: string
+  - name: signoffEnvironment  # Azure DevOps environment that carries the post-deployment approval check
+    type: string
+  - name: environmentUrl
+    type: string
+  - name: environmentId
+    type: string
+  - name: serviceConnectionId
+    type: string
+  - name: tenantId            # Microsoft Entra tenant of the target; empty means the pipeline's home tenant
+    type: string
+    default: ''
+  - name: dependsOn
+    type: object
+    default: []
+  - name: agentPool
+    type: string
+  - name: localPacPath
+    type: string
+  - name: pacVersion
+    type: string
+  - name: releaseType
+    type: string
+  - name: maxWaitMinutes      # self-hosted wait; Microsoft-hosted agents always hand off after 45 minutes
+    type: number
+
+stages:
+  - stage: Deploy_${{ parameters.name }}
+    displayName: 'Deploy: ${{ parameters.displayName }}'
+    dependsOn: ${{ parameters.dependsOn }}
+    variables:
+      targetUrl: ${{ parameters.environmentUrl }}
+      targetId: ${{ parameters.environmentId }}
+      targetConnection: ${{ parameters.serviceConnectionId }}
+      ${{ if ne(parameters.tenantId, '') }}:
+        tenantId: ${{ parameters.tenantId }}
+      ${{ if eq(parameters.agentPool, 'Azure Pipelines') }}:
+        deployWaitMinutes: 45
+      ${{ else }}:
+        deployWaitMinutes: ${{ parameters.maxWaitMinutes }}
+    pool:
+      ${{ if eq(parameters.agentPool, 'Azure Pipelines') }}:
+        vmImage: windows-latest
+      ${{ else }}:
+        name: ${{ parameters.agentPool }}
+    jobs:
+      - deployment: Deploy
+        displayName: 'pac package deploy'
+        environment: ${{ parameters.adoEnvironment }}
+        ${{ if eq(parameters.agentPool, 'Azure Pipelines') }}:
+          timeoutInMinutes: 60
+        ${{ else }}:
+          timeoutInMinutes: 300
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+                  fetchDepth: 1
+                # Declares the WIF service connection for this stage (deploy, monitor, and verify jobs)
+                # so the PowerShell wrappers can request its federated token. This step never executes.
+                - task: PowerPlatformWhoAmI@2
+                  displayName: 'Declare service connection'
+                  condition: false
+                  inputs:
+                    authenticationType: PowerPlatformSPN
+                    PowerPlatformSPN: ${{ parameters.serviceConnectionId }}
+                - download: build
+                  artifact: UnifiedPackage
+                - task: PowerShell@2
+                  name: deploy
+                  displayName: 'PAC CLI: deploy unified package to ${{ parameters.displayName }}'
+                  env:
+                    SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+                  inputs:
+                    pwsh: ${{ eq(parameters.agentPool, 'Azure Pipelines') }}
+                    targetType: inline
+                    script: |
+                      Import-Module '$(modulePath)'
+                      $local = if ('${{ parameters.agentPool }}' -ne 'Azure Pipelines') { '${{ parameters.localPacPath }}' } else { '' }
+                      Install-PacCli -Version '${{ parameters.pacVersion }}' -LocalPacPath $local | Out-Null
+
+                      $artifact = '$(Pipeline.Workspace)/build/UnifiedPackage'
+                      $manifest = Get-Content (Join-Path $artifact 'build-manifest.json') -Raw | ConvertFrom-Json
+                      Write-Host "Artifact: build $($manifest.buildNumber) (#$($manifest.buildId)), compiled against $($manifest.appVersion)"
+                      Write-Host "##vso[build.updatebuildnumber]$($manifest.buildNumber)-rel.$(Build.BuildId)"
+                      Add-BuildTag "artifact-$($manifest.buildId)"
+
+                      Connect-PacEnvironment -EnvironmentUrl '$(targetUrl)' -ServiceConnectionId '$(targetConnection)' `
+                        -TenantId '$(tenantId)' -ApplicationId '$(deployAppId)' -Name 'fno-${{ parameters.name }}'
+
+                      foreach ($model in $manifest.models) {
+                        $package = Join-Path $artifact $model.package
+                        if ((Get-FileHash $package -Algorithm SHA256).Hash -ne $model.sha256) { throw "Hash mismatch for $($model.package)." }
+                        Invoke-ErpPackageDeploy -PackagePath $package -EnvironmentUrl '$(targetUrl)' `
+                          -ReleaseType '${{ parameters.releaseType }}' -MaxWaitMinutes $(deployWaitMinutes) | Out-Null
+                      }
+
+      # Each monitor gets its own 60-minute budget and only runs while the deployment is still in progress.
+      - job: Monitor1
+        displayName: 'Monitor deployment (1)'
+        dependsOn: Deploy
+        condition: and(succeeded(), eq(dependencies.Deploy.outputs['Deploy.deploy.deployState'], 'InProgress'))
+        timeoutInMinutes: 60
+        variables:
+          operationId: $[ dependencies.Deploy.outputs['Deploy.deploy.asyncOperationId'] ]
+        steps:
+          - checkout: self
+            fetchDepth: 1
+          - task: PowerShell@2
+            name: wait
+            displayName: 'Wait for the Finance and Operations deployment'
+            env:
+              SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+            inputs:
+              pwsh: ${{ eq(parameters.agentPool, 'Azure Pipelines') }}
+              targetType: inline
+              script: |
+                Import-Module '$(modulePath)'
+                Wait-ErpDeployment -EnvironmentUrl '$(targetUrl)' -AsyncOperationId '$(operationId)' -MaxWaitMinutes 55 `
+                  -ServiceConnectionId '$(targetConnection)' -TenantId '$(tenantId)' -ApplicationId '$(deployAppId)' | Out-Null
+
+      - job: Monitor2
+        displayName: 'Monitor deployment (2)'
+        dependsOn: [Deploy, Monitor1]
+        condition: and(succeeded(), eq(dependencies.Monitor1.outputs['wait.deployState'], 'InProgress'))
+        timeoutInMinutes: 60
+        variables:
+          operationId: $[ dependencies.Deploy.outputs['Deploy.deploy.asyncOperationId'] ]
+        steps:
+          - checkout: self
+            fetchDepth: 1
+          - task: PowerShell@2
+            name: wait
+            displayName: 'Wait for the Finance and Operations deployment'
+            env:
+              SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+            inputs:
+              pwsh: ${{ eq(parameters.agentPool, 'Azure Pipelines') }}
+              targetType: inline
+              script: |
+                Import-Module '$(modulePath)'
+                Wait-ErpDeployment -EnvironmentUrl '$(targetUrl)' -AsyncOperationId '$(operationId)' -MaxWaitMinutes 55 -FailIfStillRunning `
+                  -ServiceConnectionId '$(targetConnection)' -TenantId '$(tenantId)' -ApplicationId '$(deployAppId)' | Out-Null
+
+      - job: Verify
+        displayName: 'Verify deployment'
+        dependsOn: [Deploy, Monitor1, Monitor2]
+        condition: |
+          and(
+            in(dependencies.Deploy.result, 'Succeeded', 'SucceededWithIssues'),
+            in(dependencies.Monitor1.result, 'Succeeded', 'Skipped'),
+            in(dependencies.Monitor2.result, 'Succeeded', 'Skipped')
+          )
+        variables:
+          operationId: $[ dependencies.Deploy.outputs['Deploy.deploy.asyncOperationId'] ]
+        steps:
+          - checkout: self
+            fetchDepth: 1
+          - task: PowerShell@2
+            displayName: 'Confirm the package in Dataverse and the F&O version in the Power Platform API'
+            env:
+              SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+            inputs:
+              pwsh: ${{ eq(parameters.agentPool, 'Azure Pipelines') }}
+              targetType: inline
+              script: |
+                Import-Module '$(modulePath)'
+                $dv = Get-FederatedAccessToken -ServiceConnectionId '$(targetConnection)' -TenantId '$(tenantId)' `
+                  -ApplicationId '$(deployAppId)' -Scope '$(targetUrl)/.default'
+                $op = Invoke-RestMethod -Headers @{ Authorization = "Bearer $dv" } `
+                  -Uri "$(targetUrl)/api/data/v9.2/asyncoperations($(operationId))?`$select=statecode,statuscode,startedon,completedon,friendlymessage"
+                Write-Host "Async operation: statecode=$($op.statecode) statuscode=$($op.statuscode) started=$($op.startedon) completed=$($op.completedon)"
+                if ($op.statecode -ne 3 -or $op.statuscode -ne 30) { throw "Deployment did not succeed: $($op.friendlymessage)" }
+                $rows = Invoke-RestMethod -Headers @{ Authorization = "Bearer $dv"; Prefer = 'odata.include-annotations="*"' } `
+                  -Uri "$(targetUrl)/api/data/v9.2/msprov_fnopackages?`$top=3&`$orderby=createdon desc&`$select=msprov_name,statuscode,createdon,modifiedon"
+                $rows.value | ForEach-Object { Write-Host ("  {0}  {1}  {2}" -f $_.createdon, $_.msprov_name, $_.'statuscode@OData.Community.Display.V1.FormattedValue') }
+                try {
+                  $pp = Get-FederatedAccessToken -ServiceConnectionId '$(targetConnection)' -TenantId '$(tenantId)' `
+                    -ApplicationId '$(deployAppId)' -Scope 'https://api.powerplatform.com/.default'
+                  $props = Get-FinOpsEnvironmentInfo -EnvironmentId '$(targetId)' -AccessToken $pp
+                  Write-Host "Finance and Operations $($props.applicationVersion) on platform $($props.platformVersion) ($($props.deploymentType))"
+                } catch { Write-PipelineWarning "Power Platform API read skipped: $($_.Exception.Message)" }
+                Add-BuildTag 'deployed-${{ parameters.name }}'
+
+  - stage: Signoff_${{ parameters.name }}
+    displayName: 'Sign-off: ${{ parameters.displayName }}'
+    dependsOn: Deploy_${{ parameters.name }}
+    pool:
+      ${{ if eq(parameters.agentPool, 'Azure Pipelines') }}:
+        vmImage: windows-latest
+      ${{ else }}:
+        name: ${{ parameters.agentPool }}
+    jobs:
+      - deployment: Signoff
+        displayName: 'Post-deployment approval'
+        environment: ${{ parameters.signoffEnvironment }}
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - download: none
+                - powershell: |
+                    Write-Host "Post-deployment approval recorded for ${{ parameters.displayName }}."
+                    Write-Host "##vso[build.addbuildtag]approved-${{ parameters.name }}"
+                  displayName: 'Record sign-off'

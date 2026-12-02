@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#091F2C">
+  <title>Finance and Operations ALM dashboard</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'%3E%3Crect width='9' height='9' fill='%23F25022'/%3E%3Crect x='11' width='9' height='9' fill='%237FBA00'/%3E%3Crect y='11' width='9' height='9' fill='%2300A4EF'/%3E%3Crect x='11' y='11' width='9' height='9' fill='%23FFB900'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to main content</a>
+  <div class="backdrop" aria-hidden="true">
+    <span class="blob blob-pink"></span>
+    <span class="blob blob-lilac"></span>
+    <span class="blob blob-sky"></span>
+    <span class="ribbon"></span>
+  </div>
+
+  <header class="topbar">
+    <div class="brand">
+      <span class="ms-logo" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+      <span class="brand-word">Microsoft</span>
+      <span class="brand-divider" aria-hidden="true"></span>
+      <span class="brand-product">Finance and Operations ALM</span>
+    </div>
+    <nav class="tabs" aria-label="Dashboard sections">
+      <button class="tab" data-tab="fleet" aria-current="page">Fleet</button>
+      <button class="tab" data-tab="releases">Releases</button>
+      <button class="tab" data-tab="access">Access</button>
+      <button class="tab" data-tab="tenants" hidden>Tenants</button>
+    </nav>
+    <div class="account" id="account"></div>
+  </header>
+
+  <main id="main" tabindex="-1">
+    <section id="view-signed-out" class="view" hidden></section>
+    <section id="view-fleet" class="view" hidden></section>
+    <section id="view-releases" class="view" hidden></section>
+    <section id="view-access" class="view" hidden></section>
+    <section id="view-tenants" class="view" hidden></section>
+  </main>
+
+  <footer class="footer">
+    <span>Built on the Power Platform Management SDK for .NET, Dataverse, and Azure DevOps.</span>
+    <span id="footer-meta"></span>
+  </footer>
+
+  <div id="drawer-backdrop" class="drawer-backdrop" hidden>
+    <aside id="drawer" class="drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title"></aside>
+  </div>
+
+  <div id="modal-backdrop" class="modal-backdrop" hidden>
+    <section id="modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title"></section>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -1,2 +1,4 @@
 # This repository is private until it's published, so its own GitHub URLs return 404 to the link checker.
 ^https://github\.com/microsoft/powerplatform-msg-samples
+# Admin portals reject automated requests.
+^https://entra\.microsoft\.com
