@@ -26,7 +26,7 @@
     Preflight      Checks this computer (PowerShell, modules, policies, Power Platform CLI, network to both orgs) and writes
                    preflight-<time>.txt. Runs in Windows PowerShell 5.1 too. Doesn't sign in.
     SupportBundle  Zips the logs, transcripts, CSV reports, reconciliation reports, sync state, settings file, and a
-                   diagnostics summary into one file to send to Microsoft. Doesn't connect to Dataverse.
+                   diagnostics summary into one file for troubleshooting. Doesn't connect to Dataverse.
 
   Scope: nothing is hard-coded. Every run finds your unmanaged solutions and your publishers in the source, and includes
   everything in those solutions and everything with those publishers' prefixes, so customizations created after the
@@ -73,7 +73,7 @@ param(
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-$ToolkitVersion = '1.4'
+$ToolkitVersion = '1.4.1'
 
 # >>> host resilience (shared by the Dataverse migration toolkit and diagnostics, v1.4) >>>
 # Runs before anything else, so a locked-down or damaged PowerShell either keeps working or stops with a clear reason.
@@ -233,7 +233,7 @@ function New-MigZip {
         return $zip
     }
     catch { $errors += "Windows zip folders: $($_.Exception.Message)" }
-    throw "Couldn't create $zip ($($errors -join '; ')). The files are still in $src; zip that folder yourself and send it."
+    throw "Couldn't create $zip ($($errors -join '; ')). The files are still in $src; zip that folder yourself if you need one file."
 }
 
 function Find-MigPwsh {
@@ -2803,7 +2803,7 @@ function New-SupportBundle {
     $zip = New-MigZip -SourceDirectory $work -ZipPath $zip
     Remove-Item $work -Recurse -Force
     Write-Host ("Support bundle: {0} ({1} files, {2:n1} MB)" -f $zip, ($files.Count + 2), ((Get-Item $zip).Length / 1MB)) -ForegroundColor Green
-    Write-Host 'Send this file to Microsoft. It contains logs, transcripts, CSV and reconciliation reports, sync state, and your settings file:'
+    Write-Host 'Review it before you share it with anyone, such as your implementation partner. It contains logs, transcripts, CSV and reconciliation reports, sync state, and your settings file:'
     Write-Host 'org URLs, record IDs, user names, and Dataverse error messages. It contains no passwords, tokens, record contents, or solution files.'
 }
 function Get-Cfg([string]$Name, $Default) {
@@ -3121,7 +3121,7 @@ catch {
     Write-RunLog "FAILED: $($err.Exception.Message)" 'Error'
     Write-RunLog "Error type $($err.Exception.GetType().FullName) at $where" 'Error'
     if ($err.ScriptStackTrace) { Write-RunLog "Stack: $(($err.ScriptStackTrace -split '\r?\n' | Where-Object { $_ }) -join ' <- ')" 'Error' }
-    Write-RunLog "Phase $Phase stopped. It's safe to fix the cause and run the same command again. For help, run: .\Invoke-DataverseMigration.ps1 -Phase SupportBundle, and send the .zip it creates." 'Error'
+    Write-RunLog "Phase $Phase stopped. It's safe to fix the cause and run the same command again. To collect everything for troubleshooting in one file, run: .\Invoke-DataverseMigration.ps1 -Phase SupportBundle" 'Error'
     Exit-Run 1
 }
 if ($script:Problems.Count) {

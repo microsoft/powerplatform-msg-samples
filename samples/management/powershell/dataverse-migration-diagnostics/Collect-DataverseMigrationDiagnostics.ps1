@@ -23,7 +23,7 @@ param(
 
     [switch]$SelfTest,
 
-    # Checks this computer and the network instead of collecting. Writes a report to send if something fails.
+    # Checks this computer and the network instead of collecting. Writes a report that says what to fix.
     [switch]$Preflight,
 
     # Optional for -Preflight: also checks that this Dataverse environment is reachable.
@@ -188,7 +188,7 @@ function New-MigZip {
         return $zip
     }
     catch { $errors += "Windows zip folders: $($_.Exception.Message)" }
-    throw "Couldn't create $zip ($($errors -join '; ')). The files are still in $src; zip that folder yourself and send it."
+    throw "Couldn't create $zip ($($errors -join '; ')). The files are still in $src; zip that folder yourself if you need one file."
 }
 
 function Find-MigPwsh {
@@ -333,7 +333,7 @@ Set-StrictMode -Version 2.0
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 
-$script:CollectorVersion = "1.4.0"
+$script:CollectorVersion = "1.4.1"
 $script:ApiVersion = "v9.2"
 $script:ApiBase = $null
 $script:Headers = @{}
@@ -2332,7 +2332,7 @@ function New-DiagnosticHtmlReport {
         "This environment is Uno schema and includes the Finance and Operations application infrastructure."
     }
     else {
-        "Review the schema type with Microsoft before planning the target environment."
+        "Confirm the schema type before you plan the target environment."
     }
 
     $topTablesHtml = New-HtmlTable -Rows $topTables -Columns @("DisplayName", "LogicalName", "RecordCount", "IsCustomEntity", "IsManaged")
@@ -2500,7 +2500,7 @@ planning steps. The CSV files contain the complete inventories.
 
 PRIVACY AND SECURITY
 --------------------
-Review this bundle before sharing it with Microsoft or another party.
+Review this bundle before you share it with anyone.
 
 The bundle can contain:
 - User IDs, Microsoft Entra object IDs, names, and email addresses
@@ -3182,7 +3182,7 @@ function Invoke-Main {
     }
     catch {
         $zipPath = "not created: $($_.Exception.Message)"
-        Write-Status "  The ZIP couldn't be created. Zip the folder $($script:OutputDirectory) yourself and send it." "Warning"
+        Write-Status "  The ZIP couldn't be created. Zip the folder $($script:OutputDirectory) yourself if you need one file." "Warning"
     }
 
     Write-Host ""

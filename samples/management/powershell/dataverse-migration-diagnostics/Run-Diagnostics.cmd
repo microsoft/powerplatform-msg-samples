@@ -46,7 +46,7 @@ if "%EXITCODE%"=="3" (
   echo PowerShell is damaged on this computer. See the message above.
 ) else if not "%EXITCODE%"=="0" (
   echo The collector did not complete. Read the error above, then run: Run-Diagnostics.cmd preflight
-  echo and send the preflight report it saves on your desktop.
+  echo and read the preflight report it saves on your desktop. It says what to fix.
 )
 pause
 exit /b %EXITCODE%
