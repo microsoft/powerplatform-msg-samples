@@ -1,0 +1,31 @@
+name: New sample proposal
+description: Propose a new sample before you build it.
+title: "[Sample proposal]: "
+labels: ["sample-proposal"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options: [Governance, Security, Management]
+    validations:
+      required: true
+  - type: dropdown
+    id: tech
+    attributes:
+      label: Tech
+      options: [C# SDK, Python SDK, PAC CLI, AdminV2 connector, PowerShell, TypeScript, Code apps, Managed apps, Power Automate, Copilot Studio, Other]
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Admin outcome
+      description: What job does this sample help someone do?
+    validations:
+      required: true
+  - type: textarea
+    id: apis
+    attributes:
+      label: APIs and permissions
+      description: Which Power Platform API operations and permissions will it use?

@@ -1,0 +1,25 @@
+name: host-check
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  global-host-only:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fail on non-global Power Platform API hosts
+        run: |
+          # Allowed: api.powerplatform.com. Anything else under *.api.powerplatform.com or a non-production
+          # cloud host is a tenant-, environment-, or test-specific endpoint and isn't supported in samples.
+          pattern='[A-Za-z0-9.-]+\.api\.powerplatform\.com|api\.(dev|test|preprod)\.powerplatform\.com'
+          if grep -rEnI "$pattern" --exclude-dir=.git --exclude-dir=.github . ; then
+            echo "::error::Use only https://api.powerplatform.com. See SAMPLE_GUIDELINES.md (house rule 1)."
+            exit 1
+          fi
+          echo "Only the global Power Platform API host is used."
