@@ -1,2 +1,2 @@
 powerplatform-management>=2.0
-azure-identity>=1.15
+azure-identity>=1.27.0
