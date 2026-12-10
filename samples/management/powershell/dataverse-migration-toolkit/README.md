@@ -18,11 +18,10 @@ Everything is in one script, `Invoke-DataverseMigration.ps1`, driven by one sett
 Before you start, run the [Dataverse migration diagnostics](../dataverse-migration-diagnostics/README.md) to inventory
 the source environment.
 
-## Download
+## Get the files
 
-Download `dataverse-migration-toolkit-v1.4.1.zip` from this repository's
-[Releases](https://github.com/microsoft/powerplatform-msg-samples/releases), and extract it to a folder. Or copy this
-folder.
+Copy the files in this folder to a folder on your computer. Or download the repository (**Code** > **Download ZIP**)
+and use this folder.
 
 ## Requirements
 

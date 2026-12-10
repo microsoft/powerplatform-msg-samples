@@ -16,11 +16,10 @@ metadata.
 Use it to scope a Standard-to-Full schema migration: what you have, what's custom, and what needs attention. To run the migration itself, use the
 [Dataverse migration toolkit](../dataverse-migration-toolkit/README.md).
 
-## Download
+## Get the files
 
-Download `dataverse-migration-diagnostics-v1.4.1.zip` from this repository's
-[Releases](https://github.com/microsoft/powerplatform-msg-samples/releases), and extract it to a folder. Or copy this
-folder.
+Copy the files in this folder to a folder on your computer. Or download the repository (**Code** > **Download ZIP**)
+and use this folder.
 
 ## Run it
 

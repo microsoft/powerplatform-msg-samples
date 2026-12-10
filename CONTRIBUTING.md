@@ -34,7 +34,3 @@ Maintainers on the Power Platform product team add samples like this:
 3. **Follow the house rules** in [SAMPLE_GUIDELINES.md](SAMPLE_GUIDELINES.md), and write the README from its template.
 4. **Open a pull request** and complete the checklist. CI checks hosts, secrets, links, Markdown, and builds, and
    [CODEOWNERS](.github/CODEOWNERS) requests a review from the area owner.
-5. **Publish a download (optional).** For samples that customers download and run, such as scripts, list a
-   `| **Version** | <version> |` row in the README's table. After the pull request merges, push a tag named
-   `<sample-folder>-v<version>` (for example, `dataverse-migration-toolkit-v1.4`). The `release-sample` workflow zips the
-   sample folder and publishes it as a GitHub release.
