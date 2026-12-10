@@ -9,6 +9,9 @@
   trued up until cutover. Everything is driven by one settings file (create it with -Phase Init).
 
   Phases (run in this order over the project):
+    Dependencies   Read-only: explodes the dependency graph of everything that would be packaged, pulls in what's needed,
+                   orders the transport solutions, and checks the target has every managed solution they need (or gets it
+                   from VendorZips). Writes dependency-report.csv. Prepare runs it first and stops if something's missing.
     Init           Writes a settings file template (migration.config.psd1) to fill in.
     Prepare        Org settings -> find your solutions and customizations and package them into transport solutions in
                    the source -> deploy managed prerequisites, Core, and Apps to the target and recreate your solutions
@@ -54,7 +57,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory, Position = 0)]
-    [ValidateSet('Init', 'Prepare', 'Sync', 'Cutover', 'VirtualTables', 'Settings', 'Package', 'Deploy', 'Security', 'Compare', 'AutoNumberSeeds', 'Automation', 'FlowOwners', 'SupportBundle', 'Preflight')]
+    [ValidateSet('Init', 'Prepare', 'Sync', 'Cutover', 'VirtualTables', 'Settings', 'Package', 'Deploy', 'Security', 'Compare', 'AutoNumberSeeds', 'Automation', 'FlowOwners', 'SupportBundle', 'Preflight', 'Dependencies')]
     [string]$Phase,
     [string]$ConfigFile = '.\migration.config.psd1',
     [switch]$DryRun,
@@ -73,7 +76,7 @@ param(
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-$ToolkitVersion = '1.4.1'
+$ToolkitVersion = '1.5.1'
 
 # >>> host resilience (shared by the Dataverse migration toolkit and diagnostics, v1.4) >>>
 # Runs before anything else, so a locked-down or damaged PowerShell either keeps working or stops with a clear reason.
@@ -947,7 +950,9 @@ function Get-SolutionZipInfo([string]$Zip) {
     $z = [IO.Compression.ZipFile]::OpenRead((Resolve-Path $Zip))
     try {
         $r = [IO.StreamReader]::new($z.GetEntry('solution.xml').Open()); [xml]$x = $r.ReadToEnd(); $r.Close()
-        return [pscustomobject]@{ Name = $x.ImportExportXml.SolutionManifest.UniqueName; Version = [version]$x.ImportExportXml.SolutionManifest.Version; Managed = $x.ImportExportXml.SolutionManifest.Managed -eq '1' }
+        # solutions this one needs, from the missing-dependency list the platform writes into every export
+        $req = @($x.SelectNodes('//MissingDependencies/MissingDependency/Required') | ForEach-Object { ($_.GetAttribute('solution') -replace '\s*\([^)]*\)\s*$', '').Trim() } | Where-Object { $_ } | Sort-Object -Unique)
+        return [pscustomobject]@{ Name = $x.ImportExportXml.SolutionManifest.UniqueName; Version = [version]$x.ImportExportXml.SolutionManifest.Version; Managed = $x.ImportExportXml.SolutionManifest.Managed -eq '1'; RequiredSolutions = $req }
     }
     finally { $z.Dispose() }
 }
@@ -962,6 +967,8 @@ function Get-MigrationScope {
       CDS Default Publisher), and the transport publisher. Microsoft publishers never count. Their prefixes, plus -Prefix,
       are the schema prefixes that are packaged and copied. This runs in every phase, so solutions, publishers, and
       components created since the last run are picked up. -Discover:$false keeps only -Prefix (the v1.2 behavior).
+      -IgnoreSolution (managed or unmanaged, v1.5.1) leaves a solution out completely: it isn't yours, isn't a managed
+      prerequisite, and its components (listed in IgnoredIds and IgnoredTableIds) are left out by Get-MigrationPackagePlan.
     #>
     param(
         [Parameter(Mandatory)][string]$SourceUrl,
@@ -970,12 +977,72 @@ function Get-MigrationScope {
         [string[]]$Prefix = @(),
         [string[]]$ExcludePrefix = @(),
         [string[]]$ExcludeSolution = @(),
+        [string[]]$IgnoreSolution = @(),
+        [string[]]$IncludePublisher = @(),
         [bool]$Discover = $true
     )
     $exPfx = @($ExcludePrefix | ForEach-Object { ConvertTo-MigPrefix $_ } | Where-Object { $_ })
     $pubs = @(Get-DvAll -OrgUrl $SourceUrl -Path 'publishers?$select=publisherid,uniquename,friendlyname,customizationprefix,customizationoptionvalueprefix,description')
-    $sols = @(Get-DvAll -OrgUrl $SourceUrl -Path 'solutions?$select=solutionid,uniquename,friendlyname,version,ismanaged,description,_publisherid_value&$filter=isvisible eq true')
-    $isOwn = { param($s) -not $s.ismanaged -and $s.uniquename -ne 'Default' -and $s.uniquename -notin $TransportSolutions -and $s.uniquename -notin $ExcludeSolution }
+    $sols = @(Get-DvAll -OrgUrl $SourceUrl -Path 'solutions?$select=solutionid,uniquename,friendlyname,version,ismanaged,description,_publisherid_value,_parentsolutionid_value&$filter=isvisible eq true')
+    $IgnoreSolution = @($IgnoreSolution | Where-Object { $_ } | Sort-Object -Unique)
+    # patches of an ignored solution are ignored with it
+    $ignoredParentIds = @($sols | Where-Object { $_.uniquename -in $IgnoreSolution } | ForEach-Object { "$($_.solutionid)".ToLowerInvariant() })
+    $IgnoreSolution = @(@($IgnoreSolution) + @($sols | Where-Object { $_._parentsolutionid_value -and "$($_._parentsolutionid_value)".ToLowerInvariant() -in $ignoredParentIds } | ForEach-Object uniquename) | Sort-Object -Unique)
+    $isOwn = { param($s) -not $s.ismanaged -and $s.uniquename -ne 'Default' -and $s.uniquename -notin $TransportSolutions -and $s.uniquename -notin $ExcludeSolution -and $s.uniquename -notin $IgnoreSolution }
+    # ---- IgnoreSolutions: the solutions, and the components they own (objectid -> solution unique name). A component that
+    # an ignored solution only references (a Microsoft or partner table it customizes, for example) stays in scope.
+    # Ownership comes from Dataverse's base solution of the component (dependency records; patches count as their parent;
+    # unmanaged components have the unmanaged Active solution as base). Without a dependency record, the ignored solution
+    # owns it only if no managed solution outside its family has it.
+    $reservedIgnored = @($IgnoreSolution | Where-Object { $_ -in @('Default', 'Active', 'System', 'Basic') + @($TransportSolutions) })
+    $ignoredSols = [System.Collections.Generic.List[object]]::new()
+    $ignoredIds = @{}
+    $ignoredTableIds = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $unknownIgnored = @()
+    $allSols = @{}
+    if (@($IgnoreSolution | Where-Object { $_ -notin $reservedIgnored }).Count) {
+        foreach ($x in (Get-DvAll -OrgUrl $SourceUrl -Path 'solutions?$select=solutionid,uniquename,ismanaged,_parentsolutionid_value')) { $allSols["$($x.solutionid)".ToLowerInvariant()] = $x }
+    }
+    $rootOf = { param([string]$Id) $x = $allSols[$Id]; if ($x -and $x._parentsolutionid_value) { "$($x._parentsolutionid_value)".ToLowerInvariant() } else { $Id } }
+    $inFilter = { param([string]$Property, $Ids) "Microsoft.Dynamics.CRM.In(PropertyName='$Property',PropertyValues=[" + ((@($Ids) | ForEach-Object { "'$_'" }) -join ',') + '])' }
+    foreach ($n in @($IgnoreSolution | Where-Object { $_ -notin $reservedIgnored })) {
+        $s = @($sols | Where-Object uniquename -eq $n | Select-Object -First 1)
+        if (-not $s.Count) { $unknownIgnored += $n; continue }
+        $sid = "$($s[0].solutionid)".ToLowerInvariant()
+        $fam = & $rootOf $sid
+        $rows = @(Get-DvAll -OrgUrl $SourceUrl -Path "solutioncomponents?`$select=objectid,componenttype&`$filter=_solutionid_value eq $sid")
+        $inSols = @{}; $baseOf = @{}
+        $memberIds = @($rows | ForEach-Object { "$($_.objectid)".ToLowerInvariant() } | Sort-Object -Unique)
+        for ($i = 0; $i -lt $memberIds.Count; $i += 60) {
+            $batch = @($memberIds[$i..([Math]::Min($i + 60, $memberIds.Count) - 1)])
+            foreach ($r in (Get-DvAll -OrgUrl $SourceUrl -Path "solutioncomponents?`$select=objectid,_solutionid_value&`$filter=$(& $inFilter 'objectid' $batch)")) {
+                $k = "$($r.objectid)".ToLowerInvariant()
+                if (-not $inSols.ContainsKey($k)) { $inSols[$k] = [System.Collections.Generic.List[string]]::new() }
+                $inSols[$k].Add("$($r._solutionid_value)".ToLowerInvariant())
+            }
+            foreach ($side in 'required', 'dependent') {
+                foreach ($r in (Get-DvAll -OrgUrl $SourceUrl -Path "dependencies?`$select=$($side)componentobjectid,$($side)componentbasesolutionid&`$filter=$(& $inFilter "$($side)componentobjectid" $batch)")) {
+                    $k = "$($r."$($side)componentobjectid")".ToLowerInvariant(); $b = "$($r."$($side)componentbasesolutionid")".ToLowerInvariant()
+                    if ($b -and -not $baseOf.ContainsKey($k)) { $baseOf[$k] = $b }
+                }
+            }
+        }
+        $owned = 0
+        foreach ($r in $rows) {
+            $k = "$($r.objectid)".ToLowerInvariant()
+            $isOwned = if ($baseOf.ContainsKey($k) -and $allSols.ContainsKey($baseOf[$k])) {
+                $b = $baseOf[$k]
+                if ($s[0].ismanaged) { (& $rootOf $b) -eq $fam } else { -not $allSols[$b].ismanaged }
+            }
+            else { -not @(@($inSols[$k]) | Where-Object { $_ -and $allSols.ContainsKey($_) -and $allSols[$_].ismanaged -and (& $rootOf $_) -ne $fam }).Count }
+            if (-not $isOwned) { continue }
+            $owned++
+            if (-not $ignoredIds.ContainsKey($k)) { $ignoredIds[$k] = $s[0].uniquename }
+            if ([int]$r.componenttype -eq 1) { [void]$ignoredTableIds.Add($k) }
+        }
+        $ignoredSols.Add([pscustomobject]@{ Id = $sid; UniqueName = $s[0].uniquename; FriendlyName = $s[0].friendlyname; Version = $s[0].version
+                Managed = [bool]$s[0].ismanaged; Components = $owned; Referenced = $rows.Count - $owned })
+    }
     $msPrefixes = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($p in $script:MsPrefixes) { [void]$msPrefixes.Add("$($p)_") }
     $publishers = [System.Collections.Generic.List[object]]::new()
@@ -988,7 +1055,9 @@ function Get-MigrationScope {
         if ($own.Count) { $why += "owns $($own -join ', ')" }
         if ("$($p.uniquename)" -like 'DefaultPublisher*' -or "$($p.friendlyname)" -like 'CDS Default Publisher*') { $why += 'default publisher' }
         if ($PublisherUniqueName -and $p.uniquename -eq $PublisherUniqueName) { $why += 'transport publisher' }
-        $customer = $Discover -and -not $ms -and $why.Count -gt 0 -and $pfx -notin $exPfx
+        $listed = @($IncludePublisher | Where-Object { $_ -and ($_ -eq $p.uniquename -or $_ -eq $p.friendlyname -or (ConvertTo-MigPrefix $_) -eq $pfx) })
+        if ($listed.Count) { $why += 'Publishers setting' }
+        $customer = (($Discover -and -not $ms -and $why.Count -gt 0) -or $listed.Count) -and $pfx -notin $exPfx
         if ($Discover -and $ms -and $own.Count) {
             $flagged.Add([pscustomobject]@{ Kind = 'Publisher'; Name = $p.uniquename; Id = $p.publisherid
                     Reason = "owns unmanaged solution(s) $($own -join ', ') but looks like a Microsoft publisher, so it isn't included"
@@ -1012,12 +1081,14 @@ function Get-MigrationScope {
             [pscustomobject]@{ Id = $_.solutionid; UniqueName = $_.uniquename; FriendlyName = $_.friendlyname; Version = $_.version; Description = $_.description
                 PublisherId = $_._publisherid_value; Publisher = $byId[$_._publisherid_value].UniqueName }
         })
-    $managed = @($sols | Where-Object { $_.ismanaged -and $_.uniquename -notin $ExcludeSolution -and $byId.ContainsKey($_._publisherid_value) -and -not $byId[$_._publisherid_value].Microsoft } | Sort-Object uniquename | ForEach-Object {
+    $managed = @($sols | Where-Object { $_.ismanaged -and $_.uniquename -notin $ExcludeSolution -and $_.uniquename -notin $IgnoreSolution -and $byId.ContainsKey($_._publisherid_value) -and -not $byId[$_._publisherid_value].Microsoft } | Sort-Object uniquename | ForEach-Object {
             [pscustomobject]@{ UniqueName = $_.uniquename; FriendlyName = $_.friendlyname; Version = $_.version; Publisher = $byId[$_._publisherid_value].UniqueName }
         })
     $prefixes = @(@($publishers | Where-Object Customer | ForEach-Object Prefix) + @($Prefix | ForEach-Object { ConvertTo-MigPrefix $_ }) | Where-Object { $_ -and $_ -notin $exPfx } | Sort-Object -Unique)
-    [pscustomobject]@{ Discover = $Discover; Publishers = $publishers; CustomerSolutions = $custSols; ManagedSolutions = $managed; Prefixes = $prefixes
+    $unknown = @($IncludePublisher | Where-Object { $x = $_; $x -and -not ($publishers | Where-Object { $x -eq $_.UniqueName -or $x -eq $_.FriendlyName -or (ConvertTo-MigPrefix $x) -eq $_.Prefix }) })
+    [pscustomobject]@{ Discover = $Discover; Publishers = $publishers; CustomerSolutions = $custSols; ManagedSolutions = $managed; Prefixes = $prefixes; UnknownPublishers = $unknown
         ExcludedPrefixes = $exPfx; MicrosoftPrefixes = $msPrefixes; PrefixOwner = $owner; Flagged = $flagged
+        IgnoredSolutions = $ignoredSols; IgnoredIds = $ignoredIds; IgnoredTableIds = $ignoredTableIds; UnknownIgnoredSolutions = $unknownIgnored; ReservedIgnoredSolutions = $reservedIgnored
     }
 }
 
@@ -1036,6 +1107,8 @@ function Get-MigrationPackagePlan {
           and business process flows
       Flagged (listed for review, not included): unmanaged components with the prefix of a publisher that isn't yours,
       and unmanaged plug-in assemblies and custom APIs that aren't in one of your solutions.
+      Ignored (IgnoreSolutions): every component in those solutions, and the columns, relationships, forms, views, and
+      charts of their tables, is left out and listed with status 'ignored' (Ignored: id -> solution and reason).
     #>
     param(
         [Parameter(Mandatory)][string]$SourceUrl,
@@ -1055,6 +1128,12 @@ function Get-MigrationPackagePlan {
     $exSet = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($x in @($ExcludeComponent) + @($FlowNameExclude)) { if ("$x".Trim()) { [void]$exSet.Add("$x".Trim()) } }
     $excludedIds = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    # IgnoreSolutions: id -> solution and reason; tables are added below with their columns, relationships, forms, views, charts
+    $ignored = @{}
+    foreach ($k in $Scope.IgnoredIds.Keys) { $ignored[$k] = [pscustomobject]@{ Solution = $Scope.IgnoredIds[$k]; Why = "in solution $($Scope.IgnoredIds[$k]) (IgnoreSolutions)" } }
+    $ignoredTables = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $ignoredTableIds = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $ignorePart = { param([string]$Id, $Part) $k = "$Id".ToLowerInvariant(); if ($k -and -not $ignored.ContainsKey($k)) { $ignored[$k] = $Part } }
     $entityOfType = @{}; $typeOf = @{}
     foreach ($d in (Get-DvAll -OrgUrl $SourceUrl -Path 'solutioncomponentdefinitions?$select=primaryentityname,solutioncomponenttype')) {
         $entityOfType[[int]$d.solutioncomponenttype] = $d.primaryentityname; $typeOf[$d.primaryentityname] = [int]$d.solutioncomponenttype
@@ -1070,6 +1149,7 @@ function Get-MigrationPackagePlan {
         $key = $Id.ToLowerInvariant()
         if ($items.Contains($key)) { if ($items[$key].Origin -notlike "*$Origin*") { $items[$key].Origin += "; $Origin" }; return }
         if ($excludedIds.Contains($key)) { return }
+        if ($ignored.ContainsKey($key)) { & $note $Kind $Name $key 'ignored' 'Listed in IgnoreSolutions' $ignored[$key].Why; return }
         if ($exSet.Contains($key) -or ($Name -and $exSet.Contains($Name))) {
             [void]$excludedIds.Add($key)
             & $note $Kind $Name $key 'excluded' 'Listed in ExcludeComponents or FlowNameExclude' $Origin
@@ -1080,6 +1160,7 @@ function Get-MigrationPackagePlan {
     $flag = {
         param([string]$Kind, [string]$Name, [string]$Id, [string]$Reason, [string]$Action)
         $key = "$Id".ToLowerInvariant()
+        if ($ignored.ContainsKey($key)) { & $note $Kind $Name $key 'ignored' 'Listed in IgnoreSolutions' $ignored[$key].Why; return }
         if ($exSet.Contains($key) -or $exSet.Contains("$Name")) { [void]$excludedIds.Add($key); & $note $Kind $Name $key 'excluded' 'Listed in ExcludeComponents' $Reason; return }
         $flagged.Add([pscustomobject]@{ Kind = $Kind; Name = $Name; Id = $key; Reason = $Reason; Action = $Action })
     }
@@ -1097,7 +1178,21 @@ function Get-MigrationPackagePlan {
         $names["$($e.MetadataId)".ToLowerInvariant()] = $e.LogicalName
         if ($e.TableType -eq 'Virtual') { [void]$virtual.Add($e.LogicalName) }
     }
+    # ---- custom tables in IgnoreSolutions: left out with everything on them
+    $tablePart = @{}
+    foreach ($e in @($ents | Where-Object { $_.IsCustomEntity -and $Scope.IgnoredTableIds.Contains("$($_.MetadataId)") })) {
+        $tid = "$($e.MetadataId)".ToLowerInvariant()
+        [void]$ignoredTables.Add($e.LogicalName); [void]$ignoredTableIds.Add($tid); [void]$skipTables.Add($e.LogicalName)
+        $part = [pscustomobject]@{ Solution = $ignored[$tid].Solution; Why = "on table $($e.LogicalName), which is in solution $($ignored[$tid].Solution) (IgnoreSolutions)" }
+        $tablePart[$e.LogicalName] = $part
+        foreach ($a in @($e.Attributes)) { & $ignorePart $a.MetadataId $part }
+        foreach ($q in @(@('systemforms', 'formid', 'objecttypecode'), @('savedqueries', 'savedqueryid', 'returnedtypecode'), @('savedqueryvisualizations', 'savedqueryvisualizationid', 'primaryentitytypecode'))) {
+            foreach ($x in (Get-DvAll -OrgUrl $SourceUrl -Path "$($q[0])?`$select=$($q[1])&`$filter=$($q[2]) eq '$($e.LogicalName)'")) { & $ignorePart $x.($q[1]) $part }
+        }
+        & $note 'Table' $e.LogicalName $tid 'ignored' 'Listed in IgnoreSolutions' "$($ignored[$tid].Why); its rows aren't copied"
+    }
     foreach ($e in @($ents | Where-Object IsCustomEntity | Sort-Object LogicalName)) {
+        if ($ignoredTables.Contains($e.LogicalName)) { continue }
         switch (Get-MigPrefixClass $Scope $e.LogicalName) {
             'customer' {
                 & $add 'Core' $e.MetadataId 1 'Table' $e.LogicalName (& $origin $e.LogicalName)
@@ -1122,6 +1217,7 @@ function Get-MigrationPackagePlan {
     }
     # ---- your relationships between tables that aren't packaged whole
     foreach ($r in (Get-DvAll -OrgUrl $SourceUrl -Path 'RelationshipDefinitions/Microsoft.Dynamics.CRM.OneToManyRelationshipMetadata?$select=SchemaName,MetadataId,IsManaged,ReferencingEntity&$filter=IsCustomRelationship eq true')) {
+        if ($tablePart.ContainsKey("$($r.ReferencingEntity)")) { & $ignorePart $r.MetadataId $tablePart["$($r.ReferencingEntity)"] }
         if ($r.IsManaged -or -not (& $otherTable $r.ReferencingEntity) -or $virtual.Contains($r.ReferencingEntity)) { continue }
         $names["$($r.MetadataId)".ToLowerInvariant()] = $r.SchemaName
         switch (Get-MigPrefixClass $Scope $r.SchemaName) {
@@ -1130,6 +1226,7 @@ function Get-MigrationPackagePlan {
         }
     }
     foreach ($r in (Get-DvAll -OrgUrl $SourceUrl -Path 'RelationshipDefinitions/Microsoft.Dynamics.CRM.ManyToManyRelationshipMetadata?$select=SchemaName,MetadataId,IsManaged,Entity1LogicalName,Entity2LogicalName&$filter=IsCustomRelationship eq true')) {
+        foreach ($side in "$($r.Entity1LogicalName)", "$($r.Entity2LogicalName)") { if ($tablePart.ContainsKey($side)) { & $ignorePart $r.MetadataId $tablePart[$side]; break } }
         if ($r.IsManaged -or -not (& $otherTable $r.Entity1LogicalName) -or -not (& $otherTable $r.Entity2LogicalName)) { continue }
         $names["$($r.MetadataId)".ToLowerInvariant()] = $r.SchemaName
         switch (Get-MigPrefixClass $Scope $r.SchemaName) {
@@ -1283,7 +1380,298 @@ function Get-MigrationPackagePlan {
     foreach ($w in $warnings) { Write-MigLog $w 'Warning' }
     [pscustomobject]@{ Items = @($items.Values); Flagged = $flagged; Info = $info; Names = $names; EntityOfType = $entityOfType; TypeOf = $typeOf
         Members = $members; WholeTables = $whole; Connectors = $connectors; ConnectionReferences = $crs; ExcludedIds = $excludedIds; HasConnectors = [bool]$WithFlowConnectors
+        Ignored = $ignored; IgnoredTables = $ignoredTables; IgnoredTableIds = $ignoredTableIds
     }
+}
+
+function Resolve-MigrationDependencies {
+    <#
+    .SYNOPSIS
+      Explodes the dependency graph of everything that's packaged and works out a deployment order that imports (read-only).
+
+    .DESCRIPTION
+      Reads Dataverse's dependency records in the source for every packaged component and for the columns and
+      relationships of tables packaged whole, follows them to the end, and then:
+        - pulls in unmanaged components that a packaged component needs but discovery didn't pick up
+        - moves a component to an earlier transport solution when a component deployed before it needs it
+          (Core, then Apps, then Automation), so every solution's requirements are in the target before it's imported
+        - lists the managed solutions the packaged components are built on or need (for example a partner solution whose
+          tables you customized), and checks that the target has each one or that VendorZips supplies it. Managed
+          solutions can't be exported from the source, so their .zip has to come from whoever builds them.
+        - checks that tables needed from managed solutions exist in the target (F&O virtual tables, for example, exist only
+          after they're enabled)
+        - orders VendorZips so a managed solution is imported after the ones it needs
+      Changes the plan in memory only. Writes dependency-report.csv. Returns Blocking (the import would fail; each with an
+      action), VendorOrder (VendorZips in import order), and counts.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$SourceUrl,
+        [Parameter(Mandatory)][string]$TargetUrl,
+        [Parameter(Mandatory)]$Plan,
+        [Parameter(Mandatory)]$Scope,
+        [string[]]$VendorZip = @(),
+        [string]$StateFolder = '.\migration-state'
+    )
+    $SourceUrl = $SourceUrl.TrimEnd('/'); $TargetUrl = $TargetUrl.TrimEnd('/')
+    $order = @{ Core = 1; Apps = 2; Automation = 3 }
+    $items = @{}; foreach ($i in @($Plan.Items)) { $items[$i.Id] = $i }
+    $report = [System.Collections.Generic.List[object]]::new()
+    $blocking = [System.Collections.Generic.List[object]]::new()
+    $kindOf = { param([int]$t) if ($script:ComponentKinds.ContainsKey($t)) { $script:ComponentKinds[$t] } elseif ($Plan.EntityOfType.ContainsKey($t)) { $Plan.EntityOfType[$t] } else { "Component type $t" } }
+
+    # ---- source: solutions, publishers, tables
+    $sols = @{}
+    foreach ($s in (Get-DvAll -OrgUrl $SourceUrl -Path 'solutions?$select=solutionid,uniquename,friendlyname,version,ismanaged,_publisherid_value')) { $sols["$($s.solutionid)".ToLowerInvariant()] = $s }
+    $tgtSols = @{}; foreach ($s in (Get-DvAll -OrgUrl $TargetUrl -Path 'solutions?$select=uniquename,version,ismanaged')) { $tgtSols[$s.uniquename] = $s }
+    $ignoredSols = @{}; foreach ($s in @($Scope.IgnoredSolutions)) { $ignoredSols[$s.Id] = $s.UniqueName }
+    $ignoredSeen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $pubById = @{}; foreach ($p in $Scope.Publishers) { $pubById["$($p.Id)".ToLowerInvariant()] = $p }
+    $platform = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $activeId = $null
+    foreach ($k in $sols.Keys) {
+        switch ($sols[$k].uniquename) { 'Active' { $activeId = $k } 'System' { [void]$platform.Add($k) } 'Basic' { [void]$platform.Add($k) } }
+    }
+    $tables = @{}
+    foreach ($e in (Get-DvAll -OrgUrl $SourceUrl -Path 'EntityDefinitions?$select=LogicalName,MetadataId,TableType,IsManaged')) { $tables["$($e.MetadataId)".ToLowerInvariant()] = $e }
+    # tables packaged whole carry their columns, keys, and relationships (both sides) with them
+    $wholeByName = @{}
+    foreach ($i in @($Plan.Items | Where-Object { $_.Type -eq 1 -and -not $_.NoSub })) { $t = $tables[$i.Id]; if ($t) { $wholeByName[$t.LogicalName] = $i } }
+    $relTables = @{}
+    foreach ($r in (Get-DvAll -OrgUrl $SourceUrl -Path 'RelationshipDefinitions/Microsoft.Dynamics.CRM.OneToManyRelationshipMetadata?$select=MetadataId,ReferencingEntity,ReferencedEntity')) { $relTables["$($r.MetadataId)".ToLowerInvariant()] = @($r.ReferencingEntity, $r.ReferencedEntity) }
+    foreach ($r in (Get-DvAll -OrgUrl $SourceUrl -Path 'RelationshipDefinitions/Microsoft.Dynamics.CRM.ManyToManyRelationshipMetadata?$select=MetadataId,Entity1LogicalName,Entity2LogicalName')) { $relTables["$($r.MetadataId)".ToLowerInvariant()] = @($r.Entity1LogicalName, $r.Entity2LogicalName) }
+    # component types that can be added to a solution on their own; anything else (relationship roles, view attributes,
+    # labels, privileges, ...) travels with the component it belongs to
+    $rootTypes = [System.Collections.Generic.HashSet[int]]::new([int[]](1, 2, 9, 10, 14, 20, 24, 26, 29, 31, 36, 44, 46, 50, 59, 60, 61, 62, 63, 65, 66, 70, 80, 90, 91, 92, 93, 95, 150, 151, 152, 153, 154, 161, 300, 371, 372, 380))
+    $nameOf = {
+        param([string]$Id, [int]$Type)
+        if ($Plan.Names.ContainsKey($Id)) { return $Plan.Names[$Id] }
+        if ($tables.ContainsKey($Id)) { return $tables[$Id].LogicalName }
+        return "$(& $kindOf $Type) $Id"
+    }
+    $solLabel = { param($s) "$($s.uniquename) $($s.version)" }
+    $isMicrosoftSol = {
+        param($s)
+        $p = $pubById["$($s._publisherid_value)".ToLowerInvariant()]
+        if ($p) { return [bool]$p.Microsoft }
+        return "$($s.uniquename)" -match '^(msdyn|mscrm|msft|Microsoft|Dynamics)'
+    }
+    $inFilter = { param([string]$Property, $Ids) "Microsoft.Dynamics.CRM.In(PropertyName='$Property',PropertyValues=[" + ((@($Ids) | ForEach-Object { "'$_'" }) -join ',') + '])' }
+    $batches = { param($Ids, [int]$Size = 60) $a = @($Ids); for ($i = 0; $i -lt $a.Count; $i += $Size) { , @($a[$i..([Math]::Min($i + $Size, $a.Count) - 1)]) } }
+
+    # ---- managed solutions a packaged component is built on (a customized table from a partner solution, for example)
+    $needs = @{}   # managed solution id -> list of "kind name" that need it
+    $addNeed = { param([string]$SolId, [string]$What) if (-not $needs.ContainsKey($SolId)) { $needs[$SolId] = [System.Collections.Generic.List[string]]::new() }; if (-not $needs[$SolId].Contains($What)) { $needs[$SolId].Add($What) } }
+    $neededTables = @{}  # table metadata id -> list of dependents (tables from managed solutions that must exist in the target)
+    $built = 0
+    foreach ($batch in @(& $batches @($items.Keys))) {
+        foreach ($r in (Get-DvAll -OrgUrl $SourceUrl -Path ("solutioncomponents?`$select=objectid,_solutionid_value&`$filter=" + (& $inFilter 'objectid' $batch)))) {
+            $sid = "$($r._solutionid_value)".ToLowerInvariant()
+            $s = $sols[$sid]
+            if (-not $s -or -not $s.ismanaged -or $platform.Contains($sid) -or $ignoredSols.ContainsKey($sid)) { continue }
+            $it = $items["$($r.objectid)".ToLowerInvariant()]
+            if (-not $it) { continue }
+            & $addNeed $sid "$($it.Kind) $($it.Name) (built on it)"
+            if ($it.Type -eq 1) { $neededTables[$it.Id] = "$($it.Kind) $($it.Name)" }
+            $built++
+        }
+    }
+
+    # ---- dependency records, followed until nothing new turns up
+    $whole = @($Plan.Items | Where-Object { $_.Type -eq 1 -and -not $_.NoSub } | ForEach-Object Id)
+    $queue = [System.Collections.Generic.List[string]]::new(); foreach ($k in $items.Keys) { $queue.Add($k) }
+    $parentQueue = [System.Collections.Generic.List[string]]::new(); foreach ($k in $whole) { $parentQueue.Add($k) }
+    $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $edges = [System.Collections.Generic.List[object]]::new()
+    $pulled = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $rowsSeen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $sel = 'dependencyid,dependentcomponentobjectid,dependentcomponenttype,dependentcomponentparentid,requiredcomponentobjectid,requiredcomponenttype,requiredcomponentparentid,requiredcomponentbasesolutionid'
+    $pass = 0
+    while (($queue.Count -or $parentQueue.Count) -and $pass -lt 20) {
+        $pass++
+        $rows = [System.Collections.Generic.List[object]]::new()
+        $ids = @($queue | Where-Object { $seen.Add("o|$_") }); $queue.Clear()
+        foreach ($batch in @(& $batches $ids)) { foreach ($r in (Get-DvAll -OrgUrl $SourceUrl -Path "dependencies?`$select=$sel&`$filter=$(& $inFilter 'dependentcomponentobjectid' $batch)")) { if ($rowsSeen.Add("$($r.dependencyid)")) { $rows.Add($r) } } }
+        $pids = @($parentQueue | Where-Object { $seen.Add("p|$_") }); $parentQueue.Clear()
+        foreach ($batch in @(& $batches $pids)) { foreach ($r in (Get-DvAll -OrgUrl $SourceUrl -Path "dependencies?`$select=$sel&`$filter=$(& $inFilter 'dependentcomponentparentid' $batch)")) { if ($rowsSeen.Add("$($r.dependencyid)")) { $rows.Add($r) } } }
+        foreach ($r in $rows) {
+            $depId = "$($r.dependentcomponentobjectid)".ToLowerInvariant(); $depParent = "$($r.dependentcomponentparentid)".ToLowerInvariant()
+            $dep = if ($items.ContainsKey($depId)) { $items[$depId] } elseif ($items.ContainsKey($depParent)) { $items[$depParent] } else { $null }
+            if (-not $dep) { continue }
+            $reqId = "$($r.requiredcomponentobjectid)".ToLowerInvariant(); $reqParent = "$($r.requiredcomponentparentid)".ToLowerInvariant()
+            $reqType = [int]$r.requiredcomponenttype
+            $reqSol = "$($r.requiredcomponentbasesolutionid)".ToLowerInvariant()
+            if ($reqId -eq $dep.Id) { continue }
+            # needed component travels in a transport solution (itself, or as part of a table packaged whole)
+            $req = if ($items.ContainsKey($reqId)) { $items[$reqId] } elseif ($items.ContainsKey($reqParent) -and $items[$reqParent].Type -eq 1 -and -not $items[$reqParent].NoSub) { $items[$reqParent] } else { $null }
+            if (-not $req -and $reqType -eq 10 -and $relTables.ContainsKey($reqId)) { foreach ($side in $relTables[$reqId]) { if ($side -and $wholeByName.ContainsKey($side)) { $req = $wholeByName[$side]; break } } }            if ($req) { if ($req.Id -ne $dep.Id) { $edges.Add([pscustomobject]@{ Dep = $dep; Req = $req }) }; continue }
+            if ($platform.Contains($reqSol)) { continue }
+            $depLabel = "$($dep.Kind) $($dep.Name)"
+            # in IgnoreSolutions: fine only if the target already has that solution (unless Dataverse says another managed
+            # solution owns it; then the managed-prerequisite check below applies)
+            $otherBase = $sols.ContainsKey($reqSol) -and $sols[$reqSol].ismanaged -and -not $ignoredSols.ContainsKey($reqSol)
+            $ig = if ($otherBase) { $null }
+            elseif ($Plan.Ignored.ContainsKey($reqId)) { $Plan.Ignored[$reqId] }
+            elseif ($reqParent -and $Plan.IgnoredTableIds.Contains($reqParent)) { $Plan.Ignored[$reqParent] }
+            elseif ($ignoredSols.ContainsKey($reqSol)) { [pscustomobject]@{ Solution = $ignoredSols[$reqSol]; Why = "in solution $($ignoredSols[$reqSol]) (IgnoreSolutions)" } }
+            else { $null }
+            if ($ig) {
+                if ($tgtSols.ContainsKey($ig.Solution) -or -not $ignoredSeen.Add("$reqId|$($dep.Id)")) { continue }
+                $blocking.Add([pscustomobject]@{ Kind = (& $kindOf $reqType); Name = (& $nameOf $reqId $reqType); Problem = "is ignored ($($ig.Why)), but $depLabel needs it and the target doesn't have $($ig.Solution)"
+                        Action = "Put $($ig.Solution) in the target first, also leave out $($dep.Name) (ExcludeComponents), or take $($ig.Solution) out of IgnoreSolutions" })
+                continue
+            }
+            if ($reqSol -eq $activeId -or -not $sols.ContainsKey($reqSol) -or -not $sols[$reqSol].ismanaged) {
+                # unmanaged in the source and not packaged yet: pull it in (parts of other components come with them)
+                if (-not $rootTypes.Contains($reqType) -and $reqType -lt 10000) { continue }
+                $kind = & $kindOf $reqType
+                $name = & $nameOf $reqId $reqType
+                if ($Plan.ExcludedIds.Contains($reqId)) {
+                    $blocking.Add([pscustomobject]@{ Kind = $kind; Name = $name; Problem = "is excluded, but $depLabel needs it"; Action = "Remove it from ExcludeComponents, or exclude $($dep.Name) too" })
+                    continue
+                }
+                $bucket = Get-MigBucket $reqType $Plan.EntityOfType[$reqType]
+                if ($bucket -notin 'Core', 'Apps', 'Automation') {
+                    if ($bucket -eq 'NotCovered') { $blocking.Add([pscustomobject]@{ Kind = $kind; Name = $name; Problem = "isn't moved by the toolkit, but $depLabel needs it"; Action = "Move it to the target with its own solution first, or exclude $($dep.Name)" }) }
+                    continue
+                }
+                $new = [pscustomobject]@{ Bucket = $bucket; Id = $reqId; Type = $reqType; Kind = $kind; Name = $name; Origin = "needed by $depLabel"; NoSub = ($reqType -eq 1) }
+                $items[$reqId] = $new; [void]$pulled.Add($reqId); $queue.Add($reqId)
+                $edges.Add([pscustomobject]@{ Dep = $dep; Req = $new })
+                $report.Add([pscustomobject]@{ Component = $name; Kind = $kind; Status = "pulled into $bucket"; NeededBy = $depLabel; Detail = 'unmanaged in the source but not found by discovery'; Action = '' })
+                continue
+            }
+            & $addNeed $reqSol $depLabel
+            if ($reqType -eq 1) { $neededTables[$reqId] = $depLabel }
+        }
+    }
+
+    # ---- deployment order: anything needed by a component in an earlier transport solution moves to that solution
+    $moved = 0
+    for ($round = 0; $round -lt 10; $round++) {
+        $changed = $false
+        foreach ($e in $edges) {
+            if ($order[$e.Req.Bucket] -gt $order[$e.Dep.Bucket]) {
+                $report.Add([pscustomobject]@{ Component = $e.Req.Name; Kind = $e.Req.Kind; Status = "moved from $($e.Req.Bucket) to $($e.Dep.Bucket)"; NeededBy = "$($e.Dep.Kind) $($e.Dep.Name)"; Detail = "$($e.Dep.Bucket) is deployed first"; Action = '' })
+                $e.Req.Bucket = $e.Dep.Bucket; $changed = $true; $moved++
+            }
+        }
+        if (-not $changed) { break }
+    }
+    if ($pulled.Count) {
+        $Plan.Items = @($Plan.Items) + @($pulled | ForEach-Object { $items[$_] })
+        [void]$Plan.Flagged.RemoveAll([Predicate[object]] { param($x) $pulled.Contains("$($x.Id)") })
+    }
+
+    # ---- managed prerequisites: in the target already, or imported first from VendorZips
+    $tgtTables = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($e in (Get-DvAll -OrgUrl $TargetUrl -Path 'EntityDefinitions?$select=LogicalName')) { [void]$tgtTables.Add($e.LogicalName) }
+    $vendor = @{}
+    foreach ($vz in @($VendorZip | Where-Object { $_ })) {
+        if (-not (Test-Path -LiteralPath $vz)) { $blocking.Add([pscustomobject]@{ Kind = 'VendorZips'; Name = $vz; Problem = "isn't there"; Action = 'Fix the path in VendorZips' }); continue }
+        $info = Get-SolutionZipInfo $vz
+        $vendor[$info.Name] = [pscustomobject]@{ Path = $vz; Info = $info }
+    }
+    $prereqs = [System.Collections.Generic.List[object]]::new()
+    $missingSols = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($sid in $needs.Keys) {
+        $s = $sols[$sid]; $name = $s.uniquename; $ms = & $isMicrosoftSol $s
+        $who = @($needs[$sid]); $sample = (@($who | Select-Object -First 3) -join '; ') + $(if ($who.Count -gt 3) { "; and $($who.Count - 3) more" } else { '' })
+        $status = $null; $action = ''
+        if ($tgtSols.ContainsKey($name)) {
+            $status = "in the target ($($tgtSols[$name].version))"
+            if ([version]$tgtSols[$name].version -lt [version]$s.version) { $status += "; older than the source ($($s.version))" }
+        }
+        elseif ($vendor.ContainsKey($name)) { $status = "imported first from VendorZips ($($vendor[$name].Info.Version))" }
+        else {
+            [void]$missingSols.Add($name)
+            $status = 'MISSING in the target'
+            $action = if ($ms) { "Install $($s.friendlyname) ($name) in the target (Power Platform admin center > the environment > Dynamics 365 apps, or the app's own setup), then run again" }
+            else { "Managed solutions can't be exported from the source. Get the managed .zip of $name $($s.version) from whoever builds it (publisher $($pubById["$($s._publisherid_value)".ToLowerInvariant()].UniqueName)) and add it to VendorZips; it's imported before your customizations. Or exclude what needs it (see dependency-report.csv)" }
+            $blocking.Add([pscustomobject]@{ Kind = 'Managed solution'; Name = (& $solLabel $s); Problem = "isn't in the target, and $($who.Count) packaged component(s) need it, for example $sample"; Action = $action })
+        }
+        $prereqs.Add([pscustomobject]@{ Solution = $name; Version = $s.version; Microsoft = $ms; Status = $status; NeededBy = $who.Count })
+        $report.Add([pscustomobject]@{ Component = (& $solLabel $s); Kind = 'Managed solution'; Status = $status; NeededBy = $sample; Detail = "$($who.Count) packaged component(s)"; Action = $action })
+    }
+    foreach ($tid in $neededTables.Keys) {
+        $t = $tables[$tid]
+        if (-not $t -or $tgtTables.Contains($t.LogicalName)) { continue }
+        $fromMissing = $false
+        foreach ($r in (Get-DvAll -OrgUrl $SourceUrl -Path "solutioncomponents?`$select=_solutionid_value&`$filter=objectid eq $tid")) { $s = $sols["$($r._solutionid_value)".ToLowerInvariant()]; if ($s -and ($missingSols.Contains($s.uniquename) -or $vendor.ContainsKey($s.uniquename))) { $fromMissing = $true } }
+        if ($fromMissing) { continue }
+        if ($t.TableType -eq 'Virtual') {
+            $blocking.Add([pscustomobject]@{ Kind = 'Virtual table'; Name = $t.LogicalName; Problem = "isn't enabled in the target, and $($neededTables[$tid]) needs it"
+                    Action = 'Link the target to Finance and Operations and run -Phase VirtualTables before -Phase Prepare (or add it to VirtualTableListFile), or exclude what needs it' })
+        }
+        else { $blocking.Add([pscustomobject]@{ Kind = 'Table'; Name = $t.LogicalName; Problem = "isn't in the target, and $($neededTables[$tid]) needs it"; Action = 'Install the solution that provides it in the target, or exclude what needs it' }) }
+    }
+
+    # ---- VendorZips in dependency order: a managed solution after the ones it needs
+    $vendorOrder = [System.Collections.Generic.List[string]]::new()
+    $placed = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $pending = [System.Collections.Generic.List[string]]::new(); foreach ($n in $vendor.Keys) { $pending.Add($n) }
+    while ($pending.Count) {
+        $ready = @($pending | Where-Object { $n = $_; -not @($vendor[$n].Info.RequiredSolutions | Where-Object { $vendor.ContainsKey($_) -and -not $placed.Contains($_) -and $_ -ne $n }).Count } | Sort-Object)
+        if (-not $ready.Count) { $ready = @($pending | Sort-Object | Select-Object -First 1) }   # a cycle: keep going in name order
+        foreach ($n in $ready) { $vendorOrder.Add($vendor[$n].Path); [void]$placed.Add($n); [void]$pending.Remove($n) }
+    }
+    foreach ($n in $vendor.Keys) {
+        foreach ($rs in @($vendor[$n].Info.RequiredSolutions)) {
+            if ($rs -in 'Active', 'System', 'Basic' -or $vendor.ContainsKey($rs) -or $tgtSols.ContainsKey($rs)) { continue }
+            $blocking.Add([pscustomobject]@{ Kind = 'Managed solution'; Name = $rs; Problem = "isn't in the target, and $n (VendorZips) needs it"; Action = "Install $rs in the target, or add its .zip to VendorZips" })
+        }
+    }
+
+    foreach ($b in $blocking) { $report.Add([pscustomobject]@{ Component = $b.Name; Kind = $b.Kind; Status = 'BLOCKING'; NeededBy = ''; Detail = $b.Problem; Action = $b.Action }) }
+    New-Item -ItemType Directory -Force -Path $StateFolder | Out-Null
+    $out = Join-Path $StateFolder 'dependency-report.csv'
+    $report | Export-Csv $out -NoTypeInformation -Encoding utf8
+    $result = [pscustomobject]@{ Blocking = $blocking; VendorOrder = @($vendorOrder); Prerequisites = $prereqs; PulledIn = $pulled.Count; Moved = $moved
+        BuiltOnManaged = $built; Edges = $edges.Count; Report = $out
+    }
+    $script:MigLastDependencies = $result
+    return $result
+}
+
+function Test-MigZipDependencies {
+    <#
+    .SYNOPSIS
+      Checks an exported solution's own list of missing dependencies against the target, before it's imported.
+    .DESCRIPTION
+      Every exported solution lists, in solution.xml, the components it needs that it doesn't contain, with the solution
+      each comes from. This is the platform's final word on what the import needs, so it catches anything the dependency
+      records didn't. Returns one line per problem (empty when the import has what it needs).
+    #>
+    param([Parameter(Mandatory)][string]$Zip, [Parameter(Mandatory)][string]$TargetUrl)
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $z = [IO.Compression.ZipFile]::OpenRead((Resolve-Path $Zip))
+    try { $r = [IO.StreamReader]::new($z.GetEntry('solution.xml').Open()); [xml]$x = $r.ReadToEnd(); $r.Close() } finally { $z.Dispose() }
+    $missing = @($x.SelectNodes('//MissingDependencies/MissingDependency'))
+    if (-not $missing.Count) { return @() }
+    $tgtSols = @{}; foreach ($s in (Get-DvAll -OrgUrl $TargetUrl -Path 'solutions?$select=uniquename,version')) { $tgtSols[$s.uniquename] = $s.version }
+    $tgtTables = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($e in (Get-DvAll -OrgUrl $TargetUrl -Path 'EntityDefinitions?$select=LogicalName')) { [void]$tgtTables.Add($e.LogicalName) }
+    $bySolution = @{}; $tablesMissing = @{}
+    foreach ($m in $missing) {
+        # attributes vary by component type, so read them with GetAttribute ('' when missing)
+        $req = $m.SelectSingleNode('Required'); $dep = $m.SelectSingleNode('Dependent')
+        if (-not $req) { continue }
+        $rv = @{}; foreach ($a in 'solution', 'type', 'schemaName', 'displayName', 'id') { $rv[$a] = $req.GetAttribute($a) }
+        $depName = if (-not $dep) { '' } elseif ($dep.GetAttribute('schemaName')) { $dep.GetAttribute('schemaName') } elseif ($dep.GetAttribute('displayName')) { $dep.GetAttribute('displayName') } else { $dep.GetAttribute('id') }
+        $solName = ($rv.solution -replace '\s*\([^)]*\)\s*$', '').Trim()
+        if ($solName -in '', 'System', 'Basic') { continue }
+        if ($solName -eq 'Active') {
+            if ($rv.type -eq '1' -and $rv.schemaName -and -not $tgtTables.Contains($rv.schemaName)) { $tablesMissing[$rv.schemaName] = $depName }
+            continue
+        }
+        if ($tgtSols.ContainsKey($solName)) { continue }
+        if (-not $bySolution.ContainsKey($solName)) { $bySolution[$solName] = [System.Collections.Generic.List[string]]::new() }
+        $what = if ($rv.schemaName) { $rv.schemaName } elseif ($rv.displayName) { $rv.displayName } else { $rv.id }
+        if ($what -and -not $bySolution[$solName].Contains($what)) { $bySolution[$solName].Add($what) }
+    }
+    $problems = @()
+    foreach ($s in $bySolution.Keys) { $problems += "needs $($bySolution[$s].Count) component(s) from solution $s, which isn't in the target (for example $((@($bySolution[$s]) | Select-Object -First 3) -join ', ')). Install it in the target or add its managed .zip to VendorZips." }
+    foreach ($t in $tablesMissing.Keys) { $problems += "needs table $t (unmanaged in the source), which isn't in the target yet; $($tablesMissing[$t]) depends on it. Run -Phase Dependencies to see where it's packaged." }
+    return $problems
 }
 
 function Test-MigrationCoverage {
@@ -1300,7 +1688,7 @@ function Test-MigrationCoverage {
         not in target          packaged but not deployed yet, a managed solution the target doesn't have, or one of your
                                solutions (or one of its components) missing in the target
         data not copied        a custom table that isn't in the data scope (TablePrefixes/Tables) or ExcludeTables
-      Non-blocking items (excluded, environment-specific values, not covered by the toolkit, after cutover) are listed too.
+      Non-blocking items (excluded, ignored, environment-specific values, not covered by the toolkit, after cutover) are listed too.
       Automation components are deployed at cutover, after the gate, so the target check covers Core and Apps.
     #>
     param(
@@ -1362,7 +1750,7 @@ function Test-MigrationCoverage {
             if ($null -eq $tgtMembers) { & $row 'Your solutions' 'Solution' $cs.UniqueName 'not in target' $true $deploy "publisher $($cs.Publisher), version $($cs.Version)"; continue }
             $tgtKeys = Get-MigKeySet $tgtIndex $tgtMembers
             foreach ($m in @($Plan.Members[$cs.UniqueName])) {
-                if ($m.Bucket -notin 'Core', 'Apps' -or $Plan.ExcludedIds.Contains($m.Id) -or $tgtKeys.Contains((Get-MigComponentKey $srcIndex $m.Id))) { continue }
+                if ($m.Bucket -notin 'Core', 'Apps' -or $Plan.ExcludedIds.Contains($m.Id) -or $Plan.Ignored.ContainsKey($m.Id) -or $tgtKeys.Contains((Get-MigComponentKey $srcIndex $m.Id))) { continue }
                 & $row 'Your solutions' $m.Kind $m.Name 'not in target solution' $true $deploy "solution $($cs.UniqueName)"
             }
         }
@@ -1372,8 +1760,12 @@ function Test-MigrationCoverage {
         foreach ($t in @($DataScope.MissingInTarget)) { & $row 'Data' 'Table' $t 'not in target' $true 'Run -Phase Prepare (it deploys the table), then -Phase Sync' 'in the data scope; Sync skips it until the table exists in the target' }
         foreach ($t in @($DataScope.NotInScope)) { & $row 'Data' 'Table' $t.Name 'data not copied' $true 'Add it to TablePrefixes or Tables, or list it in ExcludeTables' $t.Reason }
         foreach ($t in @($DataScope.Excluded)) { & $row 'Data' 'Table' $t 'excluded' $false 'Listed in ExcludeTables' '' }
+        foreach ($t in @($DataScope.Ignored)) { & $row 'Data' 'Table' $t 'ignored' $false 'Listed in IgnoreSolutions' 'its rows are not copied' }
     }
     # 7. for information
+    foreach ($s in @($Scope.IgnoredSolutions)) {
+        & $row 'Solutions' 'Solution' "$($s.UniqueName) $($s.Version)" 'ignored' $false 'Listed in IgnoreSolutions: not moved, and not required in the target' "$(if ($s.Managed) { 'managed' } else { 'unmanaged' }); $($s.Components) component(s) it owns left out; $($s.Referenced) it only references (owned by other solutions) still in scope"
+    }
     foreach ($x in $Plan.Info) { & $row 'Customizations' $x.Kind $x.Name $x.Status $false $x.Action $x.Detail }
 
     $dir = Split-Path -Parent $OutFile
@@ -1447,6 +1839,7 @@ function Copy-CustomerSolutions {
         foreach ($m in @($Plan.Members[$cs.UniqueName])) {
             $key = Get-MigComponentKey $srcIndex $m.Id
             $status = if ($Plan.ExcludedIds.Contains($m.Id)) { 'excluded' }
+            elseif ($Plan.Ignored.ContainsKey($m.Id)) { 'ignored (IgnoreSolutions)' }
             elseif ($m.Bucket -eq 'Skip') { 'not copied (environment-specific value)' }
             elseif ($m.Bucket -eq 'NotCovered') { 'not copied (not covered by the toolkit)' }
             elseif ($m.Bucket -eq 'Automation' -and -not $IncludeAutomation) { 'pending (arrives with the Automation solution at cutover)' }
@@ -1715,6 +2108,12 @@ function Deploy-MigrationSolutions {
                 Write-MigLog "Bound $rewritten flow(s) in $s to connection references in transit$(if ($unbound.Count) { "; no reference for: $($unbound -join ', ')" })" $(if ($unbound.Count) { 'Warning' } else { 'Success' })
             }
             finally { $z.Dispose() }
+        }
+        # The export lists what it needs that it doesn't contain; make sure the target has it before importing.
+        $zipProblems = @(Test-MigZipDependencies -Zip $zip -TargetUrl $TargetUrl)
+        if ($zipProblems.Count) {
+            foreach ($zp in $zipProblems) { Write-MigLog "$s $zp" 'Error' }
+            throw "$s wasn't imported because the target is missing what it needs: $($zipProblems[0])$(if ($zipProblems.Count -gt 1) { " (and $($zipProblems.Count - 1) more in the log)" })"
         }
         $importArgs = @('solution', 'import', '--environment', $TargetUrl, '--path', $zip, '--async', '--max-async-wait-time', '90', '--publish-changes')
         if ($SettingsFile) { $importArgs += @('--settings-file', (Resolve-Path $SettingsFile)) }
@@ -2714,10 +3113,18 @@ $ConfigTemplate = @'
     # default publishers) and includes everything in those solutions and everything with those publishers' prefixes,
     # so customizations created after you filled this in are picked up. Anything found that can't be included is
     # listed in the coverage report and stops the cutover until it's included or excluded below.
-    PublisherUniqueName = 'contoso'                                   # existing publisher for the transport solutions
+    PublisherUniqueName = ''                                          # optional: publisher that owns the 3 transport solutions (default: the org's
+                                                                      # Default Publisher). It doesn't limit what's migrated.
+    Publishers          = @()                                         # optional: more publishers to treat as yours, by unique name, display name, or
+                                                                      # prefix, e.g. @('contoso', 'cr123') (publishers of your solutions are found)
     DiscoverCustomizations = $true                                    # $false = only the Prefixes below (v1.2 behavior)
     Prefixes            = @()                                         # extra schema prefixes to include, e.g. 'abc_'
-    ExcludeSolutions    = @()                                         # your unmanaged solutions to leave out, by unique name
+    ExcludeSolutions    = @()                                         # your unmanaged solutions not to recreate in the target, by unique name
+                                                                      # (components with your prefixes are still packaged)
+    IgnoreSolutions     = @()                                         # solutions (managed or unmanaged) to leave out completely, by unique name: their
+                                                                      # components, the tables' columns/forms/views and rows aren't moved, and a managed
+                                                                      # one isn't required in the target. Anything still migrated that needs them stops
+                                                                      # at -Phase Dependencies unless the target already has the solution.
     ExcludePrefixes     = @()                                         # publisher prefixes to leave out, e.g. 'test_'
     ExcludeComponents   = @()                                         # components to leave out, by name or ID (see the coverage report)
     CoreSolution        = 'MigrationCore'                             # tables, columns, choices, forms, views, web resources, security roles
@@ -2725,7 +3132,9 @@ $ConfigTemplate = @'
     AutomationSolution  = 'MigrationAutomation'                       # flows, processes, connection references, environment variables, plug-ins
     Roles               = @()                                         # extra Microsoft security roles to carry, by name (your custom roles are included)
     FlowNameExclude     = @()                                         # flow and process names to leave out
-    VendorZips          = @()                                         # managed solution .zip files to import first, e.g. '.\vendor\Partner_managed.zip'
+    VendorZips          = @()                                         # managed solutions your customizations need that the target doesn't have,
+                                                                      # imported first in dependency order, e.g. '.\vendor\Partner_managed.zip'
+                                                                      # (-Phase Dependencies lists them; managed solutions can't be exported)
     OutFolder           = '.\out'                                     # exported solution files
     AutomationSettingsFile = ''                                       # cutover: pac solution create-settings file with connection IDs
 
@@ -2832,18 +3241,73 @@ function Assert-TargetEnvironmentId {
 function Get-Transport {
     return @{ Core = "$(Get-Cfg CoreSolution 'MigrationCore')"; Apps = "$(Get-Cfg AppsSolution 'MigrationApps')"; Automation = "$(Get-Cfg AutomationSolution 'MigrationAutomation')" }
 }
+function Get-TransportPublisherSetting {
+    # PublisherUniqueName names the publisher that owns the three transport solutions; it doesn't limit what's migrated.
+    # A list there is read as: the first one owns the transport solutions, and all of them count as yours (like Publishers).
+    # Get-CfgList returns its list as one object; assign it (wrapping it in @() would nest it).
+    $list = Get-CfgList PublisherUniqueName
+    $pubs = Get-CfgList Publishers
+    $extra = @(@($pubs) + @($list) | Where-Object { $_ } | Sort-Object -Unique)
+    return [pscustomobject]@{ Name = $(if ($list.Count) { $list[0] } else { '' }); Extra = $extra }
+}
+function Resolve-TransportPublisher {
+    # The publisher that owns the transport solutions in the source: PublisherUniqueName, or else the org's Default Publisher.
+    if ($script:MigTransportPublisher) { return $script:MigTransportPublisher }
+    $tp = Get-TransportPublisherSetting
+    $scope = Get-MigScope
+    if ($tp.Name) {
+        $p = @($scope.Publishers | Where-Object { $_.UniqueName -eq $tp.Name -or $_.FriendlyName -eq $tp.Name -or $_.Prefix -eq (ConvertTo-MigPrefix $tp.Name) } | Select-Object -First 1)
+        if (-not $p.Count) { Stop-Run "PublisherUniqueName '$($tp.Name)' isn't a publisher in the source. Leave it empty to use the org's Default Publisher." }
+    }
+    else {
+        $p = @($scope.Publishers | Where-Object { "$($_.UniqueName)" -like 'DefaultPublisher*' } | Select-Object -First 1)
+        if (-not $p.Count) { Stop-Run "No Default Publisher found in the source. Set PublisherUniqueName in $ConfigFile to any existing publisher there; it only owns the transport solutions." }
+    }
+    $script:MigTransportPublisher = $p[0].UniqueName
+    Write-RunLog "Transport publisher: $($p[0].UniqueName) ($($p[0].Prefix)). It owns the three transport solutions only; what's migrated comes from your publishers and solutions."
+    return $script:MigTransportPublisher
+}
+function Step-Dependencies([switch]$StopOnBlocking) {
+    # Dependency graph of everything packaged (Resolve-MigrationDependencies), once per run.
+    if (-not $script:MigDeps) {
+        $vz = @(Get-CfgList VendorZips | ForEach-Object { Resolve-CfgPath $_ })
+        $d = Resolve-MigrationDependencies -SourceUrl $Src -TargetUrl $Tgt -Plan (Get-MigPlan -WithFlowConnectors) -Scope (Get-MigScope) -VendorZip $vz -StateFolder $State
+        $script:MigDeps = $d
+        Write-RunLog ("Dependencies: {0} link(s) between packaged components; {1} component(s) pulled in because something packaged needs them; {2} moved to an earlier transport solution; {3} built on a managed solution" -f $d.Edges, $d.PulledIn, $d.Moved, $d.BuiltOnManaged)
+        foreach ($p in @($d.Prerequisites | Sort-Object Microsoft, Solution)) {
+            Write-RunLog ("  needs managed solution {0} {1}{2}: {3} ({4} component(s))" -f $p.Solution, $p.Version, $(if ($p.Microsoft) { ' (Microsoft)' } else { '' }), $p.Status, $p.NeededBy) $(if ($p.Status -like 'MISSING*') { 'Error' } else { 'Info' })
+        }
+        if ($d.VendorOrder.Count -gt 1) { Write-RunLog "  VendorZips import order: $(($d.VendorOrder | ForEach-Object { Split-Path -Leaf $_ }) -join ' -> ')" }
+        if (-not $d.Blocking.Count) { Write-RunLog "Dependencies: the target has everything the transport solutions need, or gets it first from VendorZips. Report: $($d.Report)" 'Success' }
+    }
+    $d = $script:MigDeps
+    if ($d.Blocking.Count) {
+        foreach ($b in $d.Blocking) { Write-RunLog "Dependency: $($b.Kind) $($b.Name) $($b.Problem). $($b.Action)." 'Error' }
+        if ($StopOnBlocking) { Stop-Run "Stopped before importing anything: the target is missing $($d.Blocking.Count) prerequisite(s) listed above (also in $($d.Report)). Fix them and run the same command again." }
+        $script:Problems.Add("Dependencies: the target is missing $($d.Blocking.Count) prerequisite(s) (see $($d.Report))")
+    }
+    return $d
+}
 function Get-MigScope {
     # Your publishers, solutions, and prefixes, found once per run (Get-MigrationScope).
     if ($script:MigScope) { return $script:MigScope }
     $t = Get-Transport
-    $s = Get-MigrationScope -SourceUrl $Src -PublisherUniqueName "$(Get-Cfg PublisherUniqueName '')" -TransportSolutions @($t.Values) -Prefix (Get-CfgList Prefixes) `
-        -ExcludePrefix (Get-CfgList ExcludePrefixes) -ExcludeSolution (Get-CfgList ExcludeSolutions) -Discover ([bool](Get-Cfg DiscoverCustomizations $true))
+    $tp = Get-TransportPublisherSetting
+    $s = Get-MigrationScope -SourceUrl $Src -PublisherUniqueName $tp.Name -IncludePublisher $tp.Extra -TransportSolutions @($t.Values) -Prefix (Get-CfgList Prefixes) `
+        -ExcludePrefix (Get-CfgList ExcludePrefixes) -ExcludeSolution (Get-CfgList ExcludeSolutions) -IgnoreSolution (Get-CfgList IgnoreSolutions) -Discover ([bool](Get-Cfg DiscoverCustomizations $true))
+    if ($s.ReservedIgnoredSolutions.Count) { Stop-Run "IgnoreSolutions in $ConfigFile lists $($s.ReservedIgnoredSolutions -join ', '), which can't be ignored (system or transport solution). Remove it." }
     $s.Publishers | Sort-Object { -not $_.Customer }, UniqueName | Select-Object UniqueName, FriendlyName, Prefix, Included, Reason |
         Export-Csv (Join-Path $State 'customization-scope.csv') -NoTypeInformation -Encoding utf8
+    if ($s.UnknownPublishers.Count) {
+        $known = @($s.Publishers | Where-Object { -not $_.Microsoft } | ForEach-Object { "$($_.UniqueName) ($($_.Prefix))" }) -join ', '
+        Stop-Run "Publisher(s) $($s.UnknownPublishers -join ', ') in $ConfigFile aren't in the source. Use a unique name, display name, or prefix from: $known"
+    }
     $mine = @($s.Publishers | Where-Object Customer | ForEach-Object { "$($_.UniqueName) ($($_.Prefix))" })
     Write-RunLog ("Your publishers: {0}" -f $(if ($mine.Count) { $mine -join ', ' } else { 'none found' }))
     Write-RunLog ("Your solutions: {0}" -f $(if ($s.CustomerSolutions.Count) { ($s.CustomerSolutions | ForEach-Object { "$($_.UniqueName) $($_.Version)" }) -join ', ' } else { 'none found' }))
     Write-RunLog ("Prefixes included: {0}{1}" -f $(if ($s.Prefixes.Count) { $s.Prefixes -join ', ' } else { 'none' }), $(if (-not $s.Discover) { ' (DiscoverCustomizations is off)' }))
+    if ($s.IgnoredSolutions.Count) { Write-RunLog ("Ignored solutions (IgnoreSolutions; not moved, not required in the target): {0}" -f (($s.IgnoredSolutions | ForEach-Object { "$($_.UniqueName) $($_.Version) ($(if ($_.Managed) { 'managed' } else { 'unmanaged' }), $($_.Components) component(s) it owns$(if ($_.Referenced) { "; $($_.Referenced) owned by other solutions stay in scope" }))" }) -join ', ')) 'Warning' }
+    if ($s.UnknownIgnoredSolutions.Count) { Write-RunLog "IgnoreSolutions lists $($s.UnknownIgnoredSolutions -join ', '), which isn't a visible solution in the source; nothing to ignore for it." 'Warning' }
     $script:MigScope = $s
     return $s
 }
@@ -2855,12 +3319,13 @@ function Get-MigPlan([switch]$WithFlowConnectors) {
 }
 function Get-DataScopeInfo {
     # Tables whose rows are copied: -Tables, else the Tables setting, else custom tables with TablePrefixes or one of your
-    # publishers' prefixes; minus ExcludeTables. Tables that aren't in the target yet are skipped and reported.
+    # publishers' prefixes; minus ExcludeTables and the tables of IgnoreSolutions. Tables that aren't in the target yet are skipped and reported.
     if ($script:DataScope) { return $script:DataScope }
     $scope = Get-MigScope
     $exclude = Get-CfgList ExcludeTables
-    $all = @(Get-DvAll -OrgUrl $Src -Path 'EntityDefinitions?$select=LogicalName,IsIntersect,TableType&$filter=IsCustomEntity eq true')
-    $info = [pscustomobject]@{ Tables = @(); Source = ''; MissingInTarget = @(); NotInScope = @(); Excluded = @() }
+    $all = @(Get-DvAll -OrgUrl $Src -Path 'EntityDefinitions?$select=LogicalName,MetadataId,IsIntersect,TableType&$filter=IsCustomEntity eq true')
+    $ignoredTables = @($all | Where-Object { $scope.IgnoredTableIds.Contains("$($_.MetadataId)") } | ForEach-Object LogicalName | Sort-Object)
+    $info = [pscustomobject]@{ Tables = @(); Source = ''; MissingInTarget = @(); NotInScope = @(); Excluded = @(); Ignored = $ignoredTables }
     $cli = @($Tables | ForEach-Object { "$_" -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
     $cfgTables = Get-CfgList Tables
     if ($cli.Count) { $info.Source = 'command line (-Tables)'; $list = $cli }
@@ -2871,10 +3336,10 @@ function Get-DataScopeInfo {
         $info.Source = "prefixes $($p -join ', ')"
         $list = @($all | Where-Object { -not $_.IsIntersect -and $_.TableType -eq 'Standard' -and (Test-MigPrefix $_.LogicalName $p) } | ForEach-Object LogicalName)
     }
-    $list = @($list | Where-Object { $_ -notin $exclude } | Sort-Object -Unique)
+    $list = @($list | Where-Object { $_ -notin $exclude -and $_ -notin $ignoredTables } | Sort-Object -Unique)
     if (-not $cli.Count) {
         # custom tables of yours (or of another non-Microsoft publisher) whose rows wouldn't be copied
-        foreach ($e in @($all | Where-Object { -not $_.IsIntersect -and $_.TableType -ne 'Virtual' -and $_.LogicalName -notin $list } | Sort-Object LogicalName)) {
+        foreach ($e in @($all | Where-Object { -not $_.IsIntersect -and $_.TableType -ne 'Virtual' -and $_.LogicalName -notin $list -and $_.LogicalName -notin $ignoredTables } | Sort-Object LogicalName)) {
             $class = Get-MigPrefixClass $scope $e.LogicalName
             if ($class -notin 'customer', 'other') { continue }
             if ($e.LogicalName -in $exclude) { $info.Excluded += $e.LogicalName; continue }
@@ -2888,7 +3353,7 @@ function Get-DataScopeInfo {
     foreach ($e in (Get-DvAll -OrgUrl $Tgt -Path 'EntityDefinitions?$select=LogicalName')) { [void]$inTarget.Add($e.LogicalName) }
     $info.MissingInTarget = @($list | Where-Object { -not $inTarget.Contains($_) })
     $info.Tables = @($list | Where-Object { $inTarget.Contains($_) })
-    Write-RunLog "Data scope: $($info.Tables.Count) table(s) from $($info.Source)$(if ($exclude.Count) { "; ExcludeTables: $($exclude -join ', ')" })"
+    Write-RunLog "Data scope: $($info.Tables.Count) table(s) from $($info.Source)$(if ($exclude.Count) { "; ExcludeTables: $($exclude -join ', ')" })$(if ($ignoredTables.Count) { "; ignored (IgnoreSolutions): $($ignoredTables -join ', ')" })"
     if ($info.MissingInTarget.Count) { Write-RunLog ("{0} table(s) in the data scope aren't in the target yet and are skipped until they're deployed (run -Phase Prepare): {1}" -f $info.MissingInTarget.Count, ($info.MissingInTarget -join ', ')) 'Warning' }
     $script:DataScope = $info
     return $info
@@ -2909,18 +3374,18 @@ function Step-Settings([switch]$ApplySettings) {
 }
 function Step-Package {
     $script:MigLastPackage = $null
-    $pubName = "$(Get-Cfg PublisherUniqueName '')"
-    if (-not $pubName) { Stop-Run "Set PublisherUniqueName in $ConfigFile." }
+    $pubName = Resolve-TransportPublisher
     if (-not [bool](Get-Cfg DiscoverCustomizations $true) -and -not (Get-CfgList Prefixes).Count) { Stop-Run "Set Prefixes in $ConfigFile, or set DiscoverCustomizations = `$true." }
     $t = Get-Transport
     $plan = Get-MigPlan -WithFlowConnectors
+    $null = Step-Dependencies
     $null = New-MigrationSolutions -SourceUrl $Src @Base -PublisherUniqueName $pubName -Plan $plan -CoreSolution $t.Core -AppsSolution $t.Apps -AutomationSolution $t.Automation -PublishSource:$PublishSource
     if ($script:MigLastPackage -and $script:MigLastPackage.Failed) { $script:Problems.Add("Packaging: $($script:MigLastPackage.Failed) component(s) failed (see packaging-report.csv)") }
 }
 function Step-Deploy([string[]]$Names, [switch]$WithVendor, [switch]$Automation) {
     Assert-Pac
     $p = @{ Solutions = $Names; OutFolder = (Resolve-CfgPath (Get-Cfg OutFolder '.\out')) }
-    if ($WithVendor) { $vz = Get-CfgList VendorZips; $p.VendorZip = @($vz | ForEach-Object { Resolve-CfgPath $_ }) }
+    if ($WithVendor) { $p.VendorZip = @((Step-Dependencies).VendorOrder) }
     if ($Automation) {
         $p.RewriteFlowConnections = $true
         $sf = Resolve-CfgPath (Get-Cfg AutomationSettingsFile '')
@@ -3033,7 +3498,7 @@ if ($TokenCommand) { $Auth.TokenCommand = $TokenCommand }
 $Base = $Auth + @{ StateFolder = $State }
 $SrcTgt = @{ SourceUrl = $Src; TargetUrl = $Tgt }
 $script:Problems = [System.Collections.Generic.List[string]]::new()
-$script:MigScope = $null; $script:MigPlan = $null; $script:DataScope = $null
+$script:MigScope = $null; $script:MigPlan = $null; $script:DataScope = $null; $script:MigDeps = $null; $script:MigTransportPublisher = $null
 Initialize-MigrationSession @Auth -LogFile $script:RunLog
 Write-RunLog "Dataverse migration toolkit $ToolkitVersion | phase $Phase | source $Src | target $Tgt | state $State"
 Write-RunLog ("Environment: PowerShell {0} on {1}; script SHA256 {2}; options: {3}" -f $PSVersionTable.PSVersion, [Environment]::OSVersion.VersionString,
@@ -3054,25 +3519,32 @@ try {
         }
         'Deploy' {
             $names = if ($Solutions) { @($Solutions | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ }) } else { @((Get-Cfg CoreSolution 'MigrationCore'), (Get-Cfg AppsSolution 'MigrationApps')) }
+            $null = Step-Dependencies -StopOnBlocking
             Step-Deploy -Names $names -WithVendor
+        }
+        'Dependencies' {
+            $d = Step-Dependencies
+            $next = if ($d.Blocking.Count) { "fix what dependency-report.csv marks BLOCKING, then -Phase Dependencies again" } else { '-Phase Prepare' }
         }
         'Security' { Step-Security }
         'FlowOwners' { Step-Security -FlowOwners }
         'Compare' { $c = Step-Compare; if (-not $c.Gate) { $script:Problems.Add('Reconciliation found differences') } }
         'AutoNumberSeeds' { $null = Step-Sync -SeedsOnly }
-        'Automation' { Step-Deploy -Names @(Get-Cfg AutomationSolution 'MigrationAutomation') -Automation; $next = 'Owners create connections, then: -Phase FlowOwners' }
+        'Automation' { $null = Step-Dependencies -StopOnBlocking; Step-Deploy -Names @(Get-Cfg AutomationSolution 'MigrationAutomation') -Automation; $next = 'Owners create connections, then: -Phase FlowOwners' }
         'VirtualTables' { Step-VirtualTables }
         'Prepare' {
             Assert-Pac; $null = Assert-TargetEnvironmentId
-            Write-RunLog 'Prepare 1/5: org settings' 'Success'
+            Write-RunLog 'Prepare 1/6: dependencies (stops before anything changes if the target is missing a prerequisite)' 'Success'
+            $null = Step-Dependencies -StopOnBlocking
+            Write-RunLog 'Prepare 2/6: org settings' 'Success'
             $null = Step-Settings -ApplySettings
-            Write-RunLog 'Prepare 2/5: find your solutions and customizations; package them into transport solutions (source)' 'Success'
+            Write-RunLog 'Prepare 3/6: find your solutions and customizations; package them into transport solutions (source)' 'Success'
             Step-Package
-            Write-RunLog 'Prepare 3/5: deploy managed prerequisites, Core, and Apps; recreate your solutions (target)' 'Success'
+            Write-RunLog 'Prepare 4/6: deploy managed prerequisites, Core, and Apps; recreate your solutions (target)' 'Success'
             Step-Deploy -Names @((Get-Cfg CoreSolution 'MigrationCore'), (Get-Cfg AppsSolution 'MigrationApps')) -WithVendor
-            Write-RunLog 'Prepare 4/5: users, roles, teams (target)' 'Success'
+            Write-RunLog 'Prepare 5/6: users, roles, teams (target)' 'Success'
             Step-Security
-            Write-RunLog "Prepare 5/5: coverage (anything in the source that isn't in the target yet)" 'Success'
+            Write-RunLog "Prepare 6/6: coverage (anything in the source that isn't in the target yet)" 'Success'
             $null = Step-Coverage -OutFile (Join-Path $State ('customization-coverage-{0}.csv' -f (Get-Date -Format 'yyyyMMdd-HHmmss'))) -CheckTarget -WithData
             $next = '-Phase Sync -DryRun, then -Phase Sync'
         }
@@ -3086,6 +3558,7 @@ try {
         }
         'Cutover' {
             Assert-Pac
+            $null = Step-Dependencies -StopOnBlocking
             Write-RunLog 'Cutover 1/6: final sync (source flows off, source in administration mode)' 'Success'
             $null = Step-Sync
             if ($script:Problems.Count -and -not $AcceptDifferences) { Stop-Run "Final sync isn't clean: $($script:Problems -join '; '). Fix and re-run -Phase Cutover." }

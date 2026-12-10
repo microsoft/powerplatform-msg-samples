@@ -13,7 +13,7 @@ Everything is in one script, `Invoke-DataverseMigration.ps1`, driven by one sett
 | **APIs used** | [Dataverse Web API](https://learn.microsoft.com/power-apps/developer/data-platform/webapi/overview), Power Platform CLI solution commands, Power Platform admin API (adding users to the target) |
 | **Required permissions** | **System Administrator** in both environments, with the *Bypass custom business logic* privilege |
 | **Level** | Advanced |
-| **Version** | 1.4.1 |
+| **Version** | 1.5.1 |
 
 Before you start, run the [Dataverse migration diagnostics](../dataverse-migration-diagnostics/README.md) to inventory
 the source environment.
@@ -39,8 +39,9 @@ Sign-in is one device-code prompt per run, reused for every step of that run. Fo
 
 ```powershell
 .\Invoke-DataverseMigration.ps1 -Phase Preflight     # checks this computer and both orgs; changes nothing
-.\Invoke-DataverseMigration.ps1 -Phase Init          # writes migration.config.psd1; fill in the environments and publisher
-.\Invoke-DataverseMigration.ps1 -Phase Prepare       # settings, packaging, deploy, security, coverage
+.\Invoke-DataverseMigration.ps1 -Phase Init          # writes migration.config.psd1; fill in the environments
+.\Invoke-DataverseMigration.ps1 -Phase Dependencies  # what the target needs first (managed solutions); changes nothing
+.\Invoke-DataverseMigration.ps1 -Phase Prepare       # dependencies, settings, packaging, deploy, security, coverage
 .\Invoke-DataverseMigration.ps1 -Phase Sync -DryRun  # what would change; writes nothing
 .\Invoke-DataverseMigration.ps1 -Phase Sync          # initial load + reconciliation
 .\Invoke-DataverseMigration.ps1 -Phase Sync          # every true-up (nightly, then hourly)
@@ -56,7 +57,9 @@ settings file are picked up without editing it.
 | Scope | What's included |
 | --- | --- |
 | **Your solutions** | Every unmanaged, visible solution except Default and the transport solutions. Everything in them is packaged, and they're recreated in the target with the same publisher, unique name, version, and components. |
-| **Your publishers** | The publishers of your solutions, plus the organization's default publishers (Default Publisher, CDS Default Publisher) and `PublisherUniqueName`. Microsoft publishers never count. |
+| **Your publishers** | The publishers of your solutions, plus the organization's default publishers (Default Publisher, CDS Default Publisher), plus any listed in `Publishers` (by unique name, display name, or prefix, for publishers that own no unmanaged solution). Microsoft publishers never count. You don't need to migrate one publisher at a time: every run covers all of them together. |
+| **Transport** | `PublisherUniqueName` (optional; default: the organization's Default Publisher) only owns the three transport solutions. It doesn't limit what's migrated. |
+| **Needed by them** | Whatever the packaged components depend on. See [Dependencies](#dependencies). |
 | **Your prefixes** | Your publishers' prefixes (plus `Prefixes`). Tables, choices, web resources, canvas and model-driven apps, connection references, and environment variables with these prefixes are packaged even if they aren't in a solution; so are your columns, relationships, forms, views, and charts on Microsoft tables. Custom tables with these prefixes (plus `TablePrefixes`) are copied by **Sync**. |
 | **Always** | Unmanaged (custom) security roles, and unmanaged cloud flows, classic workflows, actions, business rules, and business process flows. |
 
@@ -77,17 +80,41 @@ with what to do:
 
 Any of these, and any source column the target doesn't have, makes the cutover GO/NO-GO gate say NO-GO. To leave
 something out on purpose, use `ExcludeSolutions`, `ExcludePrefixes`, `ExcludeComponents` (name or ID from the report),
-`FlowNameExclude`, or `ExcludeTables`. Excluded items stay in the report, marked not blocking.
+`FlowNameExclude`, or `ExcludeTables`. Excluded items stay in the report, marked not blocking. To leave a whole
+solution out, managed or unmanaged, list it in `IgnoreSolutions` (see [Ignoring a solution](#ignoring-a-solution)).
 
 `DiscoverCustomizations = $false` turns discovery off and uses only `Prefixes` and `TablePrefixes` (v1.2 behavior).
 The coverage report still lists what that leaves out.
+
+### Ignoring a solution
+
+`IgnoreSolutions = @('IntegrationFlag')` leaves that solution out of the migration completely:
+
+- Every component it owns is left out, even with one of your prefixes, and so are the columns, relationships, forms,
+  views, and charts of its tables (including unmanaged ones added on top of a managed solution). Components it only
+  references stay in scope, for example a Microsoft or partner table it customizes. Which solution owns a component
+  comes from Dataverse's base-solution data (patches count as their parent); without it, an ignored solution owns a
+  component only if no other managed solution has it.
+- The rows of its tables aren't copied by **Sync** (even if they're listed in `Tables` or `-Tables`).
+- It isn't recreated in the target (unmanaged) or required there (managed): no `VendorZips` entry is needed.
+- Everything left out is in the packaging and coverage reports with status "ignored" (not blocking).
+
+`ExcludeSolutions` is narrower: the solution isn't recreated and its publisher doesn't count as yours because of it,
+but components with your prefixes in it are still packaged.
+
+Ignoring a solution doesn't remove what other components need from it. If something that *is* migrated (a lookup from
+one of your tables to one of its tables, a form, a flow) needs one of its components, `-Phase Dependencies` reports it
+as BLOCKING unless the target already has a solution with the same unique name. Then either put that solution in the
+target first (its managed .zip, or an unmanaged copy, imported however you like), also leave out what needs it
+(`ExcludeComponents`), or take it out of `IgnoreSolutions`.
 
 ## Phases
 
 | Phase | What it does |
 | --- | --- |
 | **Init** | Writes a settings file template (doesn't overwrite one that exists). |
-| **Prepare** | 1. Org settings (applied). 2. Finds your solutions and customizations and packages them into Core, Apps, and Automation transport solutions in the **source**. 3. Imports managed prerequisites (`VendorZips`), then Core and Apps into the **target**, and recreates your solutions there. 4. Users, roles, and teams. 5. Coverage report. Rerun it whenever customizations change. |
+| **Dependencies** | Read-only. Follows the dependency graph (see [Dependencies](#dependencies)) and writes `dependency-report.csv`. Exit code `1` if the target is missing a prerequisite. |
+| **Prepare** | 1. Dependencies: stops before anything changes if the target is missing a prerequisite. 2. Org settings (applied). 3. Finds your solutions and customizations and packages them into Core, Apps, and Automation transport solutions in the **source**. 4. Imports managed prerequisites (`VendorZips`, in dependency order), then Core and Apps into the **target**, and recreates your solutions there. 5. Users, roles, and teams. 6. Coverage report. Rerun it whenever customizations change. |
 | **Sync** | GUID-preserving copy of the tables in scope (the first run is the initial load; later runs copy only changes since the last run), notes, and shares; then reconciliation (row counts, row checksums, lookups, created-on, state, owner, notes, shares, and columns) and the coverage report. Tables or columns that aren't in the target yet are skipped and reported (run **Prepare**). Options: `-DryRun`, `-SkipCompare`, `-FullResync`, `-DeleteTargetOnlyRows`, `-MaxDeletePercent`. |
 | **Cutover** | 1. Final sync. 2. Org settings (applied, then verified). 3. Reconciliation and coverage GO/NO-GO. 4. Autonumber seeds. 5. Automation solution (flows bound to connection references, imported off; `AutomationSettingsFile` supplies connections), then flows, connection references, and environment variables are added to your solutions. 6. Flow owners. Stops at the first failed gate; nothing after the final sync is changed. `-AcceptDifferences` continues past a NO-GO (logged). |
 | **VirtualTables** | Enables the same Finance and operations virtual tables as the source (or `VirtualTableListFile`). |
@@ -133,9 +160,35 @@ Everything goes in the state folder (`StateFolder`, default `.\migration-state` 
 | `customization-scope.csv` | Every publisher in the source: yours or not, and why |
 | `customization-coverage-*.csv` | Coverage report from Prepare and Package |
 | `customer-solutions.csv` | Your solutions recreated in the target, component by component |
+| `dependency-report.csv` | What was pulled in or moved, every managed solution needed and its status, and anything BLOCKING with what to do |
 | `missing-columns-*.csv` | Source columns Sync couldn't copy because the target doesn't have them yet |
 | `security-map.csv`, `security-gaps.csv`, `packaging-report.csv`, `settings-compare.csv`, `virtual-tables-enable.csv` | Security mapping and gaps, packaging (with where each component came from), settings comparison, and virtual tables enabled |
 | `support-bundle-*.zip` | Created by `-Phase SupportBundle` |
+
+## Dependencies
+
+A solution import fails if the target is missing anything the solution needs. Before anything is imported, the toolkit
+reads the source's dependency records for every packaged component (including the columns and relationships of tables
+packaged whole), follows them to the end, and:
+
+- Pulls in unmanaged components that something packaged needs but discovery didn't find.
+- Moves a component to an earlier transport solution if something deployed before it needs it, so Core, Apps, and
+  Automation each import with their requirements already in place (least dependent first).
+- Lists the managed solutions your customizations are built on or need, and checks the target has each one. Microsoft
+  solutions: install the app in the target. Other managed solutions (a partner's, or one built in house): managed
+  solutions can't be exported from the source, so get the managed .zip from whoever builds it and add it to
+  `VendorZips`. `VendorZips` are imported first, each after the managed solutions it needs. Solutions in
+  `IgnoreSolutions` aren't required (see [Ignoring a solution](#ignoring-a-solution)).
+- Checks that tables needed from managed solutions exist in the target. Finance and operations virtual tables exist only
+  after they're enabled: link the target to Finance and operations and run `-Phase VirtualTables` first.
+
+Each exported transport solution is checked once more against its own list of missing dependencies just before it's
+imported. `dependency-report.csv` lists what was pulled in or moved, every managed solution needed and its status, and
+anything BLOCKING with what to do. Run `-Phase Dependencies` on its own to check first; it changes nothing.
+
+For example, your tables named `contoso_...` are built on a managed solution called ContosoCore. Until the target has
+ContosoCore (or its .zip is in `VendorZips`), `-Phase Dependencies` reports it as BLOCKING and `-Phase Prepare` stops
+before changing anything, instead of failing halfway through the import.
 
 ## Locked-down computers
 
@@ -243,6 +296,8 @@ them. Managed solutions you don't have the .zip for are listed as "not in target
 
 | Version | Changes |
 | --- | --- |
+| 1.5.1 | New `IgnoreSolutions` setting: leaves solutions (managed or unmanaged) out of the migration completely. Their components, everything on their tables, and their tables' rows aren't moved; a managed one isn't required in the target. Anything still migrated that needs them is BLOCKING in `-Phase Dependencies` unless the target already has the solution. Listed as "ignored" in the packaging, coverage, and your-solutions reports. System and transport solutions can't be ignored; unknown names are logged as a warning. |
+| 1.5 | Dependency-aware deployment. New `-Phase Dependencies`, and **Prepare** checks dependencies first and stops before changing anything if the target is missing a prerequisite: the dependency graph of everything packaged is followed to the end, unmanaged components something needs are pulled in, components move to an earlier transport solution when needed, managed solutions your customizations need are checked in the target, and `VendorZips` are imported in dependency order. Each exported transport solution is checked against its own missing-dependency list before import. Writes `dependency-report.csv`. Publishers: `PublisherUniqueName` is optional (default: the organization's Default Publisher) and only owns the transport solutions; the new `Publishers` setting lists more publishers to treat as yours, by unique name, display name, or prefix. A list in `PublisherUniqueName` is read the same way. Unknown names stop the run with the valid choices. |
 | 1.4.1 | Messages no longer ask you to send the support bundle to Microsoft. The SupportBundle help, the message after a bundle is created, and the hint when a phase stops describe it as one file for troubleshooting that you review before you share it. |
 | 1.4 | Runs on locked-down and damaged PowerShell installs, or says exactly why it can't. New `-Phase Preflight`. No longer needs `Get-FileHash`, `Import-PowerShellDataFile`, or `Compress-Archive` (they go missing when Windows PowerShell loads PowerShell 7's modules, or their module files are blocked); loads the core modules itself when autoloading is off or `PSModulePath` is wrong; stops with a clear message in Constrained Language mode. Preflight, Init, and SupportBundle run in Windows PowerShell 5.1, and other phases switch to PowerShell 7.4 or later by themselves (installed, or portable in a `pwsh` folder). Support bundles include `preflight.txt`. Fix: Compare, Sync, and Cutover stopped with "The property 'Sum' cannot be found" when the tables in scope had no notes or shares. |
 | 1.3 | Nothing hard-coded: every run finds your unmanaged solutions and publishers in the source; packages everything in your solutions and everything with your publishers' prefixes (plus `Prefixes`), your custom security roles, and all unmanaged processes (classic workflows were skipped before because they have no unique name), your columns, relationships, forms, and views on Microsoft tables, and web resources; and copies data for every custom table with those prefixes (plus `TablePrefixes`). Your solutions are recreated in the target. New coverage report, part of the cutover GO/NO-GO gate. Sync and reconciliation report source columns missing in the target (they were skipped silently). Sync skips tables that aren't in the target yet instead of stopping. New settings: `DiscoverCustomizations`, `ExcludeSolutions`, `ExcludePrefixes`, `ExcludeComponents`, `ExcludeTables`; `Prefixes`, `TablePrefixes`, and `Roles` are now optional extras. |
