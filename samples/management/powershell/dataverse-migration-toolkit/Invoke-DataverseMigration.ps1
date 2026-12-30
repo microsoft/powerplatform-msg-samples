@@ -36,7 +36,9 @@
   settings file was filled in are picked up. Anything found that can't be included is listed in a coverage report.
 
   Safety: production data in the source is only read. In the source, only transport solutions (and connection
-  references they need) are created; nothing is published unless -PublishSource. Every phase is safe to re-run.
+  references they need) are created; nothing is published unless -PublishSource. Nothing is ever removed from the
+  source: what the settings leave out is removed from the exported copy in OutFolder, before the import (v1.5.2).
+  Every phase is safe to re-run.
   Sync deletes rows only when the source's change tracking reports a delete; rows that exist only in the target are
   kept and listed unless -DeleteTargetOnlyRows, and deletes over -MaxDeletePercent (default 10) of a table are held.
   Exit code 0 = success; 1 = failures, held deletes, or differences (details in the state folder).
@@ -76,7 +78,7 @@ param(
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-$ToolkitVersion = '1.5.1'
+$ToolkitVersion = '1.5.2'
 
 # >>> host resilience (shared by the Dataverse migration toolkit and diagnostics, v1.4) >>>
 # Runs before anything else, so a locked-down or damaged PowerShell either keeps working or stops with a clear reason.
@@ -882,6 +884,12 @@ function ConvertTo-MigPrefix([string]$Value) {
     if ($x) { return "$($x)_" }
     return $null
 }
+function ConvertTo-MigExcludeKey([string]$Value) {
+    # IDs match with or without braces, in any case (v1.5.2); names match as written (without regard to case).
+    $v = "$Value".Trim()
+    if ($v -match '^\{?([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\}?$') { return $Matches[1].ToLowerInvariant() }
+    return $v
+}
 function Get-MigNamePrefix([string]$Name) {
     if ("$Name" -match '^([A-Za-z0-9]+)_') { return "$($Matches[1].ToLowerInvariant())_" }
     return $null
@@ -1126,7 +1134,16 @@ function Get-MigrationPackagePlan {
     $infoKeys = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $warnings = [System.Collections.Generic.List[string]]::new()
     $exSet = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    foreach ($x in @($ExcludeComponent) + @($FlowNameExclude)) { if ("$x".Trim()) { [void]$exSet.Add("$x".Trim()) } }
+    $exHit = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $exListed = [ordered]@{}   # ExcludeComponents entry (normalized) -> as written, to report entries that match nothing
+    foreach ($x in @($ExcludeComponent)) { $k = ConvertTo-MigExcludeKey $x; if ($k) { [void]$exSet.Add($k); if (-not $exListed.Contains($k)) { $exListed[$k] = "$x".Trim() } } }
+    foreach ($x in @($FlowNameExclude)) { if ("$x".Trim()) { [void]$exSet.Add("$x".Trim()) } }
+    $exMatch = {
+        param([string]$Key, [string]$Name)
+        if ($Key -and $exSet.Contains($Key)) { [void]$exHit.Add($Key); return $true }
+        if ($Name -and $exSet.Contains($Name)) { [void]$exHit.Add($Name); return $true }
+        return $false
+    }
     $excludedIds = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     # IgnoreSolutions: id -> solution and reason; tables are added below with their columns, relationships, forms, views, charts
     $ignored = @{}
@@ -1149,8 +1166,8 @@ function Get-MigrationPackagePlan {
         $key = $Id.ToLowerInvariant()
         if ($items.Contains($key)) { if ($items[$key].Origin -notlike "*$Origin*") { $items[$key].Origin += "; $Origin" }; return }
         if ($excludedIds.Contains($key)) { return }
-        if ($ignored.ContainsKey($key)) { & $note $Kind $Name $key 'ignored' 'Listed in IgnoreSolutions' $ignored[$key].Why; return }
-        if ($exSet.Contains($key) -or ($Name -and $exSet.Contains($Name))) {
+        if ($ignored.ContainsKey($key)) { [void](& $exMatch $key $Name); & $note $Kind $Name $key 'ignored' 'Listed in IgnoreSolutions' $ignored[$key].Why; return }
+        if (& $exMatch $key $Name) {
             [void]$excludedIds.Add($key)
             & $note $Kind $Name $key 'excluded' 'Listed in ExcludeComponents or FlowNameExclude' $Origin
             return
@@ -1160,8 +1177,8 @@ function Get-MigrationPackagePlan {
     $flag = {
         param([string]$Kind, [string]$Name, [string]$Id, [string]$Reason, [string]$Action)
         $key = "$Id".ToLowerInvariant()
-        if ($ignored.ContainsKey($key)) { & $note $Kind $Name $key 'ignored' 'Listed in IgnoreSolutions' $ignored[$key].Why; return }
-        if ($exSet.Contains($key) -or $exSet.Contains("$Name")) { [void]$excludedIds.Add($key); & $note $Kind $Name $key 'excluded' 'Listed in ExcludeComponents' $Reason; return }
+        if ($ignored.ContainsKey($key)) { [void](& $exMatch $key $Name); & $note $Kind $Name $key 'ignored' 'Listed in IgnoreSolutions' $ignored[$key].Why; return }
+        if (& $exMatch $key $Name) { [void]$excludedIds.Add($key); & $note $Kind $Name $key 'excluded' 'Listed in ExcludeComponents' $Reason; return }
         $flagged.Add([pscustomobject]@{ Kind = $Kind; Name = $Name; Id = $key; Reason = $Reason; Action = $Action })
     }
     $otherReason = { param([string]$n) $p = Get-MigNamePrefix $n; "prefix $p belongs to publisher $($Scope.PrefixOwner[$p].Publisher), which has no unmanaged solution here, so it isn't treated as yours" }
@@ -1185,6 +1202,7 @@ function Get-MigrationPackagePlan {
         [void]$ignoredTables.Add($e.LogicalName); [void]$ignoredTableIds.Add($tid); [void]$skipTables.Add($e.LogicalName)
         $part = [pscustomobject]@{ Solution = $ignored[$tid].Solution; Why = "on table $($e.LogicalName), which is in solution $($ignored[$tid].Solution) (IgnoreSolutions)" }
         $tablePart[$e.LogicalName] = $part
+        [void](& $exMatch $tid $e.LogicalName)
         foreach ($a in @($e.Attributes)) { & $ignorePart $a.MetadataId $part }
         foreach ($q in @(@('systemforms', 'formid', 'objecttypecode'), @('savedqueries', 'savedqueryid', 'returnedtypecode'), @('savedqueryvisualizations', 'savedqueryvisualizationid', 'primaryentitytypecode'))) {
             foreach ($x in (Get-DvAll -OrgUrl $SourceUrl -Path "$($q[0])?`$select=$($q[1])&`$filter=$($q[2]) eq '$($e.LogicalName)'")) { & $ignorePart $x.($q[1]) $part }
@@ -1381,6 +1399,7 @@ function Get-MigrationPackagePlan {
     [pscustomobject]@{ Items = @($items.Values); Flagged = $flagged; Info = $info; Names = $names; EntityOfType = $entityOfType; TypeOf = $typeOf
         Members = $members; WholeTables = $whole; Connectors = $connectors; ConnectionReferences = $crs; ExcludedIds = $excludedIds; HasConnectors = [bool]$WithFlowConnectors
         Ignored = $ignored; IgnoredTables = $ignoredTables; IgnoredTableIds = $ignoredTableIds
+        ExcludeKeys = $exSet; ExcludeListed = $exListed; ExcludeHits = $exHit; LeftOut = $null
     }
 }
 
@@ -1401,6 +1420,12 @@ function Resolve-MigrationDependencies {
         - checks that tables needed from managed solutions exist in the target (F&O virtual tables, for example, exist only
           after they're enabled)
         - orders VendorZips so a managed solution is imported after the ones it needs
+        - leaves out (v1.5.2) relationships between a migrated table and a table that isn't migrated (IgnoreSolutions,
+          ExcludeComponents, ExcludePrefixes) and isn't in the target, and the lookup columns on migrated tables that
+          point at such a table: the import can't create a lookup to a table that doesn't exist. They're removed from the
+          exported copy before the import (Edit-MigTransportZip), never from the source, and listed in
+          left-out-references.csv. What uses them and can't be trimmed (a flow, a calculated column, a key, a chart) is
+          BLOCKING. With -DropLookupsToLeftOutTables:$false they're BLOCKING instead (v1.5.1 behavior).
       Changes the plan in memory only. Writes dependency-report.csv. Returns Blocking (the import would fail; each with an
       action), VendorOrder (VendorZips in import order), and counts.
     #>
@@ -1410,6 +1435,7 @@ function Resolve-MigrationDependencies {
         [Parameter(Mandatory)]$Plan,
         [Parameter(Mandatory)]$Scope,
         [string[]]$VendorZip = @(),
+        [bool]$DropLookupsToLeftOutTables = $true,
         [string]$StateFolder = '.\migration-state'
     )
     $SourceUrl = $SourceUrl.TrimEnd('/'); $TargetUrl = $TargetUrl.TrimEnd('/')
@@ -1437,8 +1463,10 @@ function Resolve-MigrationDependencies {
     $wholeByName = @{}
     foreach ($i in @($Plan.Items | Where-Object { $_.Type -eq 1 -and -not $_.NoSub })) { $t = $tables[$i.Id]; if ($t) { $wholeByName[$t.LogicalName] = $i } }
     $relTables = @{}
-    foreach ($r in (Get-DvAll -OrgUrl $SourceUrl -Path 'RelationshipDefinitions/Microsoft.Dynamics.CRM.OneToManyRelationshipMetadata?$select=MetadataId,ReferencingEntity,ReferencedEntity')) { $relTables["$($r.MetadataId)".ToLowerInvariant()] = @($r.ReferencingEntity, $r.ReferencedEntity) }
-    foreach ($r in (Get-DvAll -OrgUrl $SourceUrl -Path 'RelationshipDefinitions/Microsoft.Dynamics.CRM.ManyToManyRelationshipMetadata?$select=MetadataId,Entity1LogicalName,Entity2LogicalName')) { $relTables["$($r.MetadataId)".ToLowerInvariant()] = @($r.Entity1LogicalName, $r.Entity2LogicalName) }
+    $rels1N = @(Get-DvAll -OrgUrl $SourceUrl -Path 'RelationshipDefinitions/Microsoft.Dynamics.CRM.OneToManyRelationshipMetadata?$select=MetadataId,SchemaName,ReferencingEntity,ReferencedEntity,ReferencingAttribute,IsCustomRelationship')
+    $relsNN = @(Get-DvAll -OrgUrl $SourceUrl -Path 'RelationshipDefinitions/Microsoft.Dynamics.CRM.ManyToManyRelationshipMetadata?$select=MetadataId,SchemaName,Entity1LogicalName,Entity2LogicalName')
+    foreach ($r in $rels1N) { $relTables["$($r.MetadataId)".ToLowerInvariant()] = @($r.ReferencingEntity, $r.ReferencedEntity) }
+    foreach ($r in $relsNN) { $relTables["$($r.MetadataId)".ToLowerInvariant()] = @($r.Entity1LogicalName, $r.Entity2LogicalName) }
     # component types that can be added to a solution on their own; anything else (relationship roles, view attributes,
     # labels, privileges, ...) travels with the component it belongs to
     $rootTypes = [System.Collections.Generic.HashSet[int]]::new([int[]](1, 2, 9, 10, 14, 20, 24, 26, 29, 31, 36, 44, 46, 50, 59, 60, 61, 62, 63, 65, 66, 70, 80, 90, 91, 92, 93, 95, 150, 151, 152, 153, 154, 161, 300, 371, 372, 380))
@@ -1457,6 +1485,102 @@ function Resolve-MigrationDependencies {
     }
     $inFilter = { param([string]$Property, $Ids) "Microsoft.Dynamics.CRM.In(PropertyName='$Property',PropertyValues=[" + ((@($Ids) | ForEach-Object { "'$_'" }) -join ',') + '])' }
     $batches = { param($Ids, [int]$Size = 60) $a = @($Ids); for ($i = 0; $i -lt $a.Count; $i += $Size) { , @($a[$i..([Math]::Min($i + $Size, $a.Count) - 1)]) } }
+
+    # ---- tables that aren't migrated, and what on migrated tables points at them (v1.5.2)
+    # A table is left out when IgnoreSolutions, ExcludeComponents, or ExcludePrefixes leave it out and the target doesn't
+    # have it. Relationships between it and a migrated table, and lookup columns on migrated tables that point at it, can't
+    # be imported, so they're left out too: removed from the exported copy (Edit-MigTransportZip), never from the source.
+    $tgtTables = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($e in (Get-DvAll -OrgUrl $TargetUrl -Path 'EntityDefinitions?$select=LogicalName')) { [void]$tgtTables.Add($e.LogicalName) }
+    $packagedTables = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $wholeIdSet = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($i in @($Plan.Items | Where-Object Type -eq 1)) { $t = $tables[$i.Id]; if ($t) { [void]$packagedTables.Add($t.LogicalName); if (-not $i.NoSub) { [void]$wholeIdSet.Add($i.Id) } } }
+    $colItemByName = @{}; foreach ($i in @($Plan.Items | Where-Object Type -eq 2)) { $colItemByName["$($i.Name)".ToLowerInvariant()] = $i }
+    $goneTables = @{}   # logical name -> why it isn't migrated
+    foreach ($tid in $tables.Keys) {
+        $n = $tables[$tid].LogicalName
+        if ($packagedTables.Contains($n) -or $tgtTables.Contains($n)) { continue }
+        $why = if ($Plan.IgnoredTableIds.Contains($tid) -and $Plan.Ignored.ContainsKey($tid)) { "in solution $($Plan.Ignored[$tid].Solution) (IgnoreSolutions)" }
+        elseif ($Plan.ExcludedIds.Contains($tid)) { 'listed in ExcludeComponents' }
+        elseif ((Get-MigPrefixClass $Scope $n) -eq 'excluded') { "prefix $(Get-MigNamePrefix $n) is in ExcludePrefixes" }
+        else { $null }
+        if ($why) { $goneTables[$n] = "$n isn't migrated ($why) and the target doesn't have it" }
+    }
+    $leftOut = [System.Collections.Generic.List[object]]::new()   # Kind, Table, Name, Id, PointsAt, Why
+    $leftOutIds = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $leftOutCols = @{}   # 'table.column' -> why
+    $leftOutRels = @{}   # relationship schema name (lower case) -> why
+    $relOwner = @{}      # relationship id -> the table packaged whole that it travels with (for the dependency records below)
+    $lookupTargets = @{} # 'table.column' -> number of relationships (a multi-table lookup has one per table it can point at)
+    foreach ($r in $rels1N) { $k = "$($r.ReferencingEntity).$($r.ReferencingAttribute)".ToLowerInvariant(); $lookupTargets[$k] = 1 + [int]$lookupTargets[$k] }
+    foreach ($r in $rels1N) {
+        $rid = "$($r.MetadataId)".ToLowerInvariant(); $ing = "$($r.ReferencingEntity)"; $ed = "$($r.ReferencedEntity)"
+        if ($wholeByName.ContainsKey($ing)) { $relOwner[$rid] = $wholeByName[$ing] } elseif ($wholeByName.ContainsKey($ed)) { $relOwner[$rid] = $wholeByName[$ed] }
+        $g = if ($goneTables.ContainsKey($ed) -and -not $goneTables.ContainsKey($ing)) { $ed } elseif ($goneTables.ContainsKey($ing) -and -not $goneTables.ContainsKey($ed)) { $ing } else { $null }
+        if (-not $g) { continue }
+        $colKey = "$ing.$($r.ReferencingAttribute)".ToLowerInvariant()
+        $colIn = $g -eq $ed -and ($wholeByName.ContainsKey($ing) -or $colItemByName.ContainsKey($colKey))
+        if (-not ($items.ContainsKey($rid) -or $relOwner.ContainsKey($rid) -or $colIn)) { continue }
+        $kept = if ($g -eq $ed) { $ing } else { $ed }
+        $leftOutRels["$($r.SchemaName)".ToLowerInvariant()] = $goneTables[$g]; [void]$leftOutIds.Add($rid)
+        $leftOut.Add([pscustomobject]@{ Kind = 'Relationship'; Table = $kept; Name = $r.SchemaName; Id = $rid; PointsAt = $g; Why = $goneTables[$g] })
+        # the lookup column goes too, unless it's a system or multi-table lookup that can still point at other tables
+        if ($colIn -and $r.IsCustomRelationship -and [int]$lookupTargets[$colKey] -eq 1 -and -not $leftOutCols.ContainsKey($colKey)) {
+            $leftOutCols[$colKey] = $goneTables[$g]
+            $leftOut.Add([pscustomobject]@{ Kind = 'Column'; Table = $ing; Name = $colKey; Id = ''; PointsAt = $g; Why = $goneTables[$g] })
+        }
+    }
+    foreach ($r in $relsNN) {
+        $rid = "$($r.MetadataId)".ToLowerInvariant(); $a = "$($r.Entity1LogicalName)"; $b = "$($r.Entity2LogicalName)"
+        if ($wholeByName.ContainsKey($a)) { $relOwner[$rid] = $wholeByName[$a] } elseif ($wholeByName.ContainsKey($b)) { $relOwner[$rid] = $wholeByName[$b] }
+        $g = if ($goneTables.ContainsKey($a) -and -not $goneTables.ContainsKey($b)) { $a } elseif ($goneTables.ContainsKey($b) -and -not $goneTables.ContainsKey($a)) { $b } else { $null }
+        if (-not $g -or -not ($items.ContainsKey($rid) -or $relOwner.ContainsKey($rid))) { continue }
+        $leftOutRels["$($r.SchemaName)".ToLowerInvariant()] = $goneTables[$g]; [void]$leftOutIds.Add($rid)
+        $leftOut.Add([pscustomobject]@{ Kind = 'Relationship'; Table = $(if ($g -eq $a) { $b } else { $a }); Name = $r.SchemaName; Id = $rid; PointsAt = $g; Why = $goneTables[$g] })
+    }
+    # column IDs, and the name columns that belong to a lookup (they go with it)
+    foreach ($t in @($leftOutCols.Keys | ForEach-Object { $_.Split('.')[0] } | Sort-Object -Unique)) {
+        foreach ($a in (Get-DvAll -OrgUrl $SourceUrl -Path "EntityDefinitions(LogicalName='$t')/Attributes?`$select=LogicalName,MetadataId,AttributeOf")) {
+            $k = "$t.$($a.LogicalName)".ToLowerInvariant(); $aid = "$($a.MetadataId)".ToLowerInvariant()
+            if ($leftOutCols.ContainsKey($k)) { [void]$leftOutIds.Add($aid); foreach ($x in @($leftOut | Where-Object { $_.Kind -eq 'Column' -and $_.Name -eq $k })) { $x.Id = $aid } }
+            elseif ($a.AttributeOf -and $leftOutCols.ContainsKey("$t.$($a.AttributeOf)".ToLowerInvariant())) { [void]$leftOutIds.Add($aid) }
+        }
+    }
+    # forms, views, and charts of the tables that aren't migrated (model-driven apps and site maps can list them)
+    $goneComponentIds = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    if ($goneTables.Count -and @($Plan.Items | Where-Object { $_.Type -in 62, 80 }).Count) {
+        foreach ($g in $goneTables.Keys) {
+            foreach ($q in @(@('systemforms', 'formid', 'objecttypecode'), @('savedqueries', 'savedqueryid', 'returnedtypecode'), @('savedqueryvisualizations', 'savedqueryvisualizationid', 'primaryentitytypecode'))) {
+                foreach ($x in (Get-DvAll -OrgUrl $SourceUrl -Path "$($q[0])?`$select=$($q[1])&`$filter=$($q[2]) eq '$g'")) { [void]$goneComponentIds.Add("$($x.($q[1]))".ToLowerInvariant()) }
+            }
+        }
+    }
+    $dropRefs = $DropLookupsToLeftOutTables
+    if ($leftOut.Count -and -not $dropRefs) {
+        # v1.5.1 behavior: every reference to a table that isn't migrated stops the run
+        foreach ($x in $leftOut) {
+            $blocking.Add([pscustomobject]@{ Kind = $x.Kind; Name = $x.Name; Problem = "points at $($x.PointsAt), which $($x.Why -replace "^$([regex]::Escape($x.PointsAt)) ", '')"
+                    Action = "Migrate $($x.PointsAt) (take it out of IgnoreSolutions or ExcludeComponents, or put it in the target first), leave out $($x.Table) too, or set DropLookupsToLeftOutTables = `$true" })
+        }
+        $leftOut.Clear(); $leftOutIds.Clear(); $leftOutCols.Clear(); $leftOutRels.Clear()
+    }
+    # what uses a left-out column or relationship and can't be trimmed from the exported copy (forms and views can)
+    if ($leftOutIds.Count) {
+        $why = @{}; foreach ($x in $leftOut) { if ($x.Id) { $why[$x.Id] = $x } }
+        $seenUse = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($batch in @(& $batches @($leftOutIds))) {
+            foreach ($r in (Get-DvAll -OrgUrl $SourceUrl -Path "dependencies?`$select=dependentcomponentobjectid,dependentcomponenttype,dependentcomponentparentid,requiredcomponentobjectid&`$filter=$(& $inFilter 'requiredcomponentobjectid' $batch)")) {
+                $depId = "$($r.dependentcomponentobjectid)".ToLowerInvariant(); $depParent = "$($r.dependentcomponentparentid)".ToLowerInvariant(); $depType = [int]$r.dependentcomponenttype
+                if ($leftOutIds.Contains($depId) -or $depType -in 24, 26, 60) { continue }
+                if (-not ($items.ContainsKey($depId) -or ($depParent -and $wholeIdSet.Contains($depParent)))) { continue }
+                $x = $why["$($r.requiredcomponentobjectid)".ToLowerInvariant()]
+                if (-not $x -or -not $seenUse.Add("$depId|$($x.Name)")) { continue }
+                $depName = & $nameOf $depId $depType
+                $blocking.Add([pscustomobject]@{ Kind = (& $kindOf $depType); Name = $depName; Problem = "uses $($x.Kind.ToLower()) $($x.Name), which is left out because it points at $($x.PointsAt) ($($x.Why))"
+                        Action = "Leave $depName out too (ExcludeComponents$(if ($depType -eq 29) { ' or FlowNameExclude' })), or migrate $($x.PointsAt) (take it out of IgnoreSolutions or ExcludeComponents, or put it in the target first)" })
+            }
+        }
+    }
 
     # ---- managed solutions a packaged component is built on (a customized table from a partner solution, for example)
     $needs = @{}   # managed solution id -> list of "kind name" that need it
@@ -1479,6 +1603,9 @@ function Resolve-MigrationDependencies {
     # ---- dependency records, followed until nothing new turns up
     $whole = @($Plan.Items | Where-Object { $_.Type -eq 1 -and -not $_.NoSub } | ForEach-Object Id)
     $queue = [System.Collections.Generic.List[string]]::new(); foreach ($k in $items.Keys) { $queue.Add($k) }
+    # relationships of tables packaged whole: Dataverse files their dependency records under the table on the other side
+    # (v1.5.2; before, a relationship to a table that isn't migrated was found only when the export was checked)
+    foreach ($k in $relOwner.Keys) { if (-not $leftOutIds.Contains($k) -and -not $items.ContainsKey($k)) { $queue.Add($k) } }
     $parentQueue = [System.Collections.Generic.List[string]]::new(); foreach ($k in $whole) { $parentQueue.Add($k) }
     $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $edges = [System.Collections.Generic.List[object]]::new()
@@ -1495,7 +1622,8 @@ function Resolve-MigrationDependencies {
         foreach ($batch in @(& $batches $pids)) { foreach ($r in (Get-DvAll -OrgUrl $SourceUrl -Path "dependencies?`$select=$sel&`$filter=$(& $inFilter 'dependentcomponentparentid' $batch)")) { if ($rowsSeen.Add("$($r.dependencyid)")) { $rows.Add($r) } } }
         foreach ($r in $rows) {
             $depId = "$($r.dependentcomponentobjectid)".ToLowerInvariant(); $depParent = "$($r.dependentcomponentparentid)".ToLowerInvariant()
-            $dep = if ($items.ContainsKey($depId)) { $items[$depId] } elseif ($items.ContainsKey($depParent)) { $items[$depParent] } else { $null }
+            if ($leftOutIds.Contains($depId)) { continue }
+            $dep = if ($items.ContainsKey($depId)) { $items[$depId] } elseif ($items.ContainsKey($depParent)) { $items[$depParent] } elseif ($relOwner.ContainsKey($depId)) { $relOwner[$depId] } else { $null }
             if (-not $dep) { continue }
             $reqId = "$($r.requiredcomponentobjectid)".ToLowerInvariant(); $reqParent = "$($r.requiredcomponentparentid)".ToLowerInvariant()
             $reqType = [int]$r.requiredcomponenttype
@@ -1504,6 +1632,9 @@ function Resolve-MigrationDependencies {
             # needed component travels in a transport solution (itself, or as part of a table packaged whole)
             $req = if ($items.ContainsKey($reqId)) { $items[$reqId] } elseif ($items.ContainsKey($reqParent) -and $items[$reqParent].Type -eq 1 -and -not $items[$reqParent].NoSub) { $items[$reqParent] } else { $null }
             if (-not $req -and $reqType -eq 10 -and $relTables.ContainsKey($reqId)) { foreach ($side in $relTables[$reqId]) { if ($side -and $wholeByName.ContainsKey($side)) { $req = $wholeByName[$side]; break } } }            if ($req) { if ($req.Id -ne $dep.Id) { $edges.Add([pscustomobject]@{ Dep = $dep; Req = $req }) }; continue }
+            # forms, views, relationships, apps, and site maps are trimmed of what points at a table that isn't migrated (v1.5.2)
+            $reqTable = if ($tables.ContainsKey($reqId)) { $tables[$reqId].LogicalName } elseif ($reqParent -and $tables.ContainsKey($reqParent)) { $tables[$reqParent].LogicalName } else { $null }
+            if ($dropRefs -and ($leftOutIds.Contains($reqId) -or ($reqTable -and $goneTables.ContainsKey($reqTable))) -and [int]$r.dependentcomponenttype -in 10, 24, 26, 60, 62, 80) { continue }
             if ($platform.Contains($reqSol)) { continue }
             $depLabel = "$($dep.Kind) $($dep.Name)"
             # in IgnoreSolutions: fine only if the target already has that solution (unless Dataverse says another managed
@@ -1525,7 +1656,8 @@ function Resolve-MigrationDependencies {
                 if (-not $rootTypes.Contains($reqType) -and $reqType -lt 10000) { continue }
                 $kind = & $kindOf $reqType
                 $name = & $nameOf $reqId $reqType
-                if ($Plan.ExcludedIds.Contains($reqId)) {
+                if ($Plan.ExcludedIds.Contains($reqId) -or $Plan.ExcludeKeys.Contains($reqId)) {
+                    [void]$Plan.ExcludeHits.Add($reqId)
                     $blocking.Add([pscustomobject]@{ Kind = $kind; Name = $name; Problem = "is excluded, but $depLabel needs it"; Action = "Remove it from ExcludeComponents, or exclude $($dep.Name) too" })
                     continue
                 }
@@ -1562,9 +1694,27 @@ function Resolve-MigrationDependencies {
         [void]$Plan.Flagged.RemoveAll([Predicate[object]] { param($x) $pulled.Contains("$($x.Id)") })
     }
 
+    # ---- what's left out because it points at a table that isn't migrated: not packaged, trimmed from the exported copy
+    if ($leftOutIds.Count) {
+        $Plan.Items = @($Plan.Items | Where-Object { -not $leftOutIds.Contains($_.Id) })
+        foreach ($x in $leftOut) {
+            $Plan.Info.Add([pscustomobject]@{ Kind = $x.Kind; Name = $x.Name; Id = $x.Id; Status = 'left out'; Action = 'Points at a table that isn''t migrated; removed from the exported copy before the import'; Detail = $x.Why })
+            $report.Add([pscustomobject]@{ Component = $x.Name; Kind = $x.Kind; Status = 'left out'; NeededBy = ''; Detail = $x.Why; Action = 'Removed from the exported copy before the import (the source is unchanged)' })
+        }
+    }
+    $Plan.LeftOut = [pscustomobject]@{ Tables = $goneTables; Columns = $leftOutCols; Relationships = $leftOutRels; Ids = $leftOutIds; ComponentIds = $goneComponentIds; Rows = $leftOut; Enabled = $dropRefs }
+    New-Item -ItemType Directory -Force -Path $StateFolder | Out-Null
+    $loFile = Join-Path $StateFolder 'left-out-references.csv'
+    if ($leftOut.Count) { $leftOut | Select-Object Kind, Table, Name, PointsAt, Why | Export-Csv $loFile -NoTypeInformation -Encoding utf8 }
+    else { 'Kind,Table,Name,PointsAt,Why' | Set-Content $loFile -Encoding utf8 }
+    # ---- ExcludeComponents entries that match nothing (a typo, a display name instead of the logical name, ...)
+    foreach ($k in @($Plan.ExcludeListed.Keys)) {
+        if ($Plan.ExcludeHits.Contains($k)) { continue }
+        $report.Add([pscustomobject]@{ Component = $Plan.ExcludeListed[$k]; Kind = 'ExcludeComponents entry'; Status = 'no match'; NeededBy = ''; Detail = 'matches no component found in the source, by name or ID'
+                Action = 'Check it against the Name column of customization-coverage-<time>.csv (tables: logical name; columns: table.column), or remove it' })
+    }
+
     # ---- managed prerequisites: in the target already, or imported first from VendorZips
-    $tgtTables = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    foreach ($e in (Get-DvAll -OrgUrl $TargetUrl -Path 'EntityDefinitions?$select=LogicalName')) { [void]$tgtTables.Add($e.LogicalName) }
     $vendor = @{}
     foreach ($vz in @($VendorZip | Where-Object { $_ })) {
         if (-not (Test-Path -LiteralPath $vz)) { $blocking.Add([pscustomobject]@{ Kind = 'VendorZips'; Name = $vz; Problem = "isn't there"; Action = 'Fix the path in VendorZips' }); continue }
@@ -1626,10 +1776,276 @@ function Resolve-MigrationDependencies {
     $out = Join-Path $StateFolder 'dependency-report.csv'
     $report | Export-Csv $out -NoTypeInformation -Encoding utf8
     $result = [pscustomobject]@{ Blocking = $blocking; VendorOrder = @($vendorOrder); Prerequisites = $prereqs; PulledIn = $pulled.Count; Moved = $moved
-        BuiltOnManaged = $built; Edges = $edges.Count; Report = $out
+        BuiltOnManaged = $built; Edges = $edges.Count; Report = $out; LeftOut = $leftOut; LeftOutReport = $loFile
+        ExcludeNoMatch = @($Plan.ExcludeListed.Keys | Where-Object { -not $Plan.ExcludeHits.Contains($_) } | ForEach-Object { $Plan.ExcludeListed[$_] })
     }
     $script:MigLastDependencies = $result
     return $result
+}
+
+function Get-MigTransitFilter($Plan) {
+    # What Edit-MigTransportZip removes from an exported transport solution, from this run's plan (v1.5.2).
+    $out = @{}   # component ID -> why: left out by this run's settings, but maybe still in a transport solution from an earlier run
+    foreach ($k in @($Plan.ExcludedIds)) { $out["$k"] = 'listed in ExcludeComponents' }
+    foreach ($k in @($Plan.ExcludeKeys)) { if ("$k" -match '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') { $out["$k"] = 'listed in ExcludeComponents' } }
+    foreach ($k in @($Plan.Ignored.Keys)) { $out["$k"] = "$($Plan.Ignored[$k].Why)" }
+    $choices = @{}
+    foreach ($x in @($Plan.Info | Where-Object { $_.Kind -eq 'Choice' -and $_.Status -in 'excluded', 'ignored' })) {
+        $choices["$($x.Name)".ToLowerInvariant()] = if ($x.Status -eq 'excluded') { 'listed in ExcludeComponents' } else { "$($x.Detail)" }
+    }
+    $lo = $Plan.LeftOut
+    [pscustomobject]@{
+        Tables = $(if ($lo) { $lo.Tables } else { @{} }); Columns = $(if ($lo) { $lo.Columns } else { @{} }); Relationships = $(if ($lo) { $lo.Relationships } else { @{} })
+        ComponentIds = $(if ($lo) { $lo.ComponentIds } else { [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase) })
+        OutIds = $out; Choices = $choices
+    }
+}
+
+function Edit-MigTransportZip {
+    <#
+    .SYNOPSIS
+      Leaves out of an exported transport solution what this run's settings leave out, in the exported copy only (v1.5.2).
+
+    .DESCRIPTION
+      Works on the .zip in OutFolder, after the export and before the import. The source isn't touched: its transport
+      solutions are only ever added to, so a component an earlier run packaged stays there and is removed here instead.
+        - tables that aren't migrated and aren't in the target (IgnoreSolutions, ExcludeComponents, ExcludePrefixes)
+        - relationships between a migrated table and one of them, and the lookup columns that point at them (see
+          Resolve-MigrationDependencies), with what uses them on migrated tables: form fields, subgrids, quick views,
+          navigation links, and onchange events; view columns, conditions, sort orders, and joins; column mappings;
+          field permissions; model-driven app components and site map entries for those tables
+        - forms, views, processes, web resources, security roles, and global choices listed in ExcludeComponents or
+          FlowNameExclude, or owned by an ignored solution (a choice a migrated column still uses is kept)
+      solution.xml loses the matching root components, and the missing dependencies whose dependent was removed or
+      trimmed here. Anything else that still needs a left-out component stays listed, so Test-MigZipDependencies reports
+      it before the import. Writes transit-<solution>-<time>.csv (what was removed or trimmed, and why).
+    #>
+    param([Parameter(Mandatory)][string]$Zip, [Parameter(Mandatory)]$Filter, [string]$StateFolder = '.\migration-state')
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $report = [System.Collections.Generic.List[object]]::new()
+    $note = { param([string]$Action, [string]$Kind, [string]$Name, [string]$Why) $report.Add([pscustomobject]@{ Action = $Action; Kind = $Kind; Name = $Name; Why = $Why }) }
+    $lc = { param($v) "$v".Trim().ToLowerInvariant() }
+    $gid = { param($v) "$v".Trim().Trim('{', '}').ToLowerInvariant() }
+    $drop = { param($n) if ($n -and $n.ParentNode) { [void]$n.ParentNode.RemoveChild($n) } }
+    $text = { param($n, [string]$Child) $x = $n.SelectSingleNode($Child); if ($x) { "$($x.InnerText)".Trim() } else { '' } }
+    $newSet = { , [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase) }
+    $gone = $Filter.Tables; $cols = $Filter.Columns; $rels = $Filter.Relationships; $outIds = $Filter.OutIds
+    $colsOf = @{}
+    foreach ($k in $cols.Keys) { $p = $k.Split('.', 2); if (-not $colsOf.ContainsKey($p[0])) { $colsOf[$p[0]] = & $newSet }; [void]$colsOf[$p[0]].Add($p[1]) }
+    $noCols = & $newSet
+    $colSet = { param([string]$Table) $k = & $lc $Table; if ($colsOf.ContainsKey($k)) { , $colsOf[$k] } else { , $noCols } }
+    $quickFormHit = { param([string]$Value) foreach ($m in [regex]::Matches("$Value", 'entityname="([^"]+)"')) { if ($gone.ContainsKey($m.Groups[1].Value.ToLowerInvariant())) { return $true } }; return $false }
+    $rmTables = & $newSet; $rmCols = & $newSet; $rmRels = & $newSet; $rmIds = & $newSet; $rmChoices = & $newSet; $trimmed = & $newSet
+    $rmFiles = [System.Collections.Generic.List[string]]::new()
+    $appsTrimmed = $false
+
+    $trimForm = {
+        param($Form, $EntCols)
+        $n = 0; $uids = & $newSet
+        foreach ($c in @($Form.SelectNodes('.//control'))) {
+            if (-not $c.SelectSingleNode('ancestor::form')) { continue }   # already removed with its cell
+            $dfn = & $lc $c.GetAttribute('datafieldname')
+            $relName = & $lc (& $text $c 'parameters/RelationshipName'); $target = & $lc (& $text $c 'parameters/TargetEntityType'); $qf = & $text $c 'parameters/QuickForms'
+            if (-not (($dfn -and $EntCols.Contains($dfn)) -or ($relName -and $rels.ContainsKey($relName)) -or ($target -and $gone.ContainsKey($target)) -or ($qf -and (& $quickFormHit $qf)))) { continue }
+            $u = $c.GetAttribute('uniqueid'); if ($u) { [void]$uids.Add((& $gid $u)) }
+            $cell = $c.ParentNode
+            if ($cell.LocalName -eq 'cell') {
+                # the cell becomes a spacer, so the row, section, and tab layout stay as they are
+                & $drop $c
+                foreach ($x in @($cell.ChildNodes | Where-Object { $_.NodeType -eq 'Element' -and $_.LocalName -ne 'labels' })) { & $drop $x }
+                $cell.SetAttribute('showlabel', 'false'); $cell.SetAttribute('userspacer', 'true')
+            }
+            else { & $drop $c }
+            $n++
+        }
+        foreach ($x in @($Form.SelectNodes('.//NavBarByRelationshipItem'))) { if ($rels.ContainsKey((& $lc $x.GetAttribute('RelationshipName')))) { & $drop $x; $n++ } }
+        foreach ($x in @($Form.SelectNodes('.//event[@attribute]'))) { if ($EntCols.Contains((& $lc $x.GetAttribute('attribute')))) { & $drop $x; $n++ } }
+        foreach ($x in @($Form.SelectNodes('.//controlDescription[@forControl]'))) { if ($uids.Contains((& $gid $x.GetAttribute('forControl')))) { & $drop $x } }
+        # containers left empty (innermost first, so Navigation goes when its NavBar does)
+        $boxes = @($Form.SelectNodes('.//events | .//controlDescriptions | .//NavBar | .//Navigation')); [array]::Reverse($boxes)
+        foreach ($x in $boxes) { if ($x.ParentNode -and -not $x.SelectNodes('*').Count) { & $drop $x } }
+        return $n
+    }
+    $trimView = {
+        param($View, $EntCols)
+        $n = 0; $aliases = & $newSet
+        $fetch = $View.SelectSingleNode('fetchxml/fetch')
+        if ($fetch) {
+            foreach ($le in @($fetch.SelectNodes('.//link-entity'))) {
+                if (-not $le.SelectSingleNode('ancestor::fetch')) { continue }   # already removed with an outer join
+                $own = & $lc $le.ParentNode.GetAttribute('name'); $ln = & $lc $le.GetAttribute('name')
+                if (-not ($gone.ContainsKey($ln) -or (& $colSet $own).Contains((& $lc $le.GetAttribute('to'))) -or (& $colSet $ln).Contains((& $lc $le.GetAttribute('from'))))) { continue }
+                foreach ($x in @($le.SelectNodes('descendant-or-self::link-entity'))) { $al = $x.GetAttribute('alias'); if ($al) { [void]$aliases.Add($al) } }
+                & $drop $le; $n++
+            }
+            foreach ($x in @($fetch.SelectNodes('.//attribute | .//order'))) {
+                $own = $x.SelectSingleNode('ancestor::*[self::entity or self::link-entity][1]')
+                $an = if ($x.LocalName -eq 'order') { $x.GetAttribute('attribute') } else { $x.GetAttribute('name') }
+                if ($own -and $an -and (& $colSet $own.GetAttribute('name')).Contains((& $lc $an))) { & $drop $x; $n++ }
+            }
+            foreach ($x in @($fetch.SelectNodes('.//condition'))) {
+                $en = $x.GetAttribute('entityname')
+                if ($en) { if ($aliases.Contains($en)) { & $drop $x; $n++ }; continue }
+                $own = $x.SelectSingleNode('ancestor::*[self::entity or self::link-entity][1]')
+                if ($own -and (& $colSet $own.GetAttribute('name')).Contains((& $lc $x.GetAttribute('attribute')))) { & $drop $x; $n++ }
+            }
+            $boxes = @($fetch.SelectNodes('.//filter')); [array]::Reverse($boxes)
+            foreach ($x in $boxes) { if ($x.ParentNode -and -not $x.SelectNodes('*').Count) { & $drop $x } }
+        }
+        foreach ($c in @($View.SelectNodes('layoutxml/grid//cell'))) {
+            $cn = & $lc $c.GetAttribute('name'); $al = if ($cn.Contains('.')) { $cn.Split('.')[0] } else { '' }
+            if ($EntCols.Contains($cn) -or ($al -and $aliases.Contains($al))) { & $drop $c; $n++ }
+        }
+        return $n
+    }
+
+    $z = [IO.Compression.ZipFile]::Open((Resolve-Path $Zip).Path, 'Update')
+    try {
+        $readXml = { param([string]$Entry) $s = $z.GetEntry($Entry).Open(); try { $d = [System.Xml.XmlDocument]::new(); $d.PreserveWhitespace = $true; $d.Load($s); return , $d } finally { $s.Dispose() } }
+        $label = { param($n) $x = $n.SelectSingleNode('LocalizedNames/LocalizedName'); if ($x) { $x.GetAttribute('description') } else { '' } }
+        $cx = & $readXml 'customizations.xml'; $sx = & $readXml 'solution.xml'
+        $root = $cx.DocumentElement
+        $solName = & $text $sx.DocumentElement 'SolutionManifest/UniqueName'
+
+        # tables: left out whole, or kept and trimmed
+        foreach ($e in @($root.SelectNodes('Entities/Entity'))) {
+            $en = & $lc (& $text $e 'Name')
+            if ($en -and $gone.ContainsKey($en)) { & $drop $e; [void]$rmTables.Add($en); & $note 'removed' 'Table' $en $gone[$en]; continue }
+            $ec = & $colSet $en
+            if ($ec.Count) {
+                foreach ($a in @($e.SelectNodes('EntityInfo/entity/attributes/attribute'))) {
+                    $an = & $lc (& $text $a 'LogicalName'); if (-not $an) { $an = & $lc $a.GetAttribute('PhysicalName') }
+                    if ($ec.Contains($an)) { & $drop $a; [void]$rmCols.Add("$en.$an"); & $note 'removed' 'Column' "$en.$an" $cols["$en.$an"] }
+                }
+            }
+            foreach ($f in @($e.SelectNodes('FormXml/forms/systemform'))) {
+                $fid = & $gid (& $text $f 'formid'); $fn = "$en / $(& $label $f)"
+                if ($fid -and $outIds.ContainsKey($fid)) { & $drop $f; [void]$rmIds.Add($fid); & $note 'removed' 'Form' $fn $outIds[$fid]; continue }
+                $form = $f.SelectSingleNode('form')
+                if ($form) { $n = & $trimForm $form $ec; if ($n) { [void]$trimmed.Add($fid); & $note 'trimmed' 'Form' $fn "$n field(s), subgrid(s), link(s), or event(s) for left-out columns or tables taken off" } }
+            }
+            foreach ($v in @($e.SelectNodes('SavedQueries/savedqueries/savedquery'))) {
+                $vid = & $gid (& $text $v 'savedqueryid'); $vn = "$en / $(& $label $v)"
+                if ($vid -and $outIds.ContainsKey($vid)) { & $drop $v; [void]$rmIds.Add($vid); & $note 'removed' 'View' $vn $outIds[$vid]; continue }
+                $n = & $trimView $v $ec
+                if ($n) { [void]$trimmed.Add($vid); & $note 'trimmed' 'View' $vn "$n column(s), condition(s), or join(s) for left-out columns or tables taken off" }
+            }
+        }
+        # relationships
+        foreach ($r in @($root.SelectNodes('EntityRelationships/EntityRelationship'))) {
+            $rn = & $lc $r.GetAttribute('Name')
+            $side = @('ReferencingEntityName', 'ReferencedEntityName', 'FirstEntityName', 'SecondEntityName') | ForEach-Object { & $lc (& $text $r $_) } | Where-Object { $_ -and $gone.ContainsKey($_) } | Select-Object -First 1
+            if (-not ($rels.ContainsKey($rn) -or $side)) { continue }
+            & $drop $r; [void]$rmRels.Add($rn); & $note 'removed' 'Relationship' $r.GetAttribute('Name') $(if ($rels.ContainsKey($rn)) { $rels[$rn] } else { $gone[$side] })
+        }
+        # column mappings and field permissions
+        foreach ($m in @($root.SelectNodes('EntityMaps/EntityMap'))) {
+            $src = & $lc (& $text $m 'EntitySource'); $tgt = & $lc (& $text $m 'EntityTarget')
+            if ($gone.ContainsKey($src) -or $gone.ContainsKey($tgt)) { & $drop $m; & $note 'removed' 'Column mappings' "$src -> $tgt" $(if ($gone.ContainsKey($src)) { $gone[$src] } else { $gone[$tgt] }); continue }
+            foreach ($am in @($m.SelectNodes('AttributeMaps/AttributeMap'))) {
+                $as = & $lc (& $text $am 'AttributeSource'); $at = & $lc (& $text $am 'AttributeTarget')
+                if ((& $colSet $src).Contains($as) -or (& $colSet $tgt).Contains($at)) { & $drop $am; & $note 'removed' 'Column mapping' "$src.$as -> $tgt.$at" 'maps a left-out lookup column' }
+            }
+        }
+        foreach ($fp in @($root.SelectNodes('FieldSecurityProfiles/FieldSecurityProfile/FieldPermissions/FieldPermission'))) {
+            $en = & $lc $fp.GetAttribute('entityname'); $an = & $lc $fp.GetAttribute('attributelogicalname')
+            if ($gone.ContainsKey($en) -or (& $colSet $en).Contains($an)) { & $drop $fp; & $note 'removed' 'Field permission' "$en.$an" 'for a left-out column or table' }
+        }
+        # model-driven apps and site maps
+        foreach ($c in @($root.SelectNodes('AppModules/AppModule/AppModuleComponents/AppModuleComponent'))) {
+            $sn = & $lc $c.GetAttribute('schemaName'); $cid = & $gid $c.GetAttribute('id')
+            if (($c.GetAttribute('type') -eq '1' -and $gone.ContainsKey($sn)) -or ($cid -and ($Filter.ComponentIds.Contains($cid) -or $rmIds.Contains($cid)))) {
+                & $drop $c; $appsTrimmed = $true; & $note 'removed' 'App component' $(if ($sn) { $sn } else { $cid }) 'a left-out table, or one of its forms, views, or charts'
+            }
+        }
+        foreach ($s in @($root.SelectNodes('//SubArea[@Entity]'))) {
+            $en = & $lc $s.GetAttribute('Entity')
+            if ($gone.ContainsKey($en)) { & $drop $s; $appsTrimmed = $true; & $note 'removed' 'Site map entry' "$($s.GetAttribute('Id')) ($en)" $gone[$en] }
+        }
+        # global choices, processes, web resources, and roles that this run's settings leave out
+        $used = & $newSet
+        foreach ($o in @($root.SelectNodes('Entities/Entity/EntityInfo/entity/attributes/attribute/OptionSetName'))) { [void]$used.Add("$($o.InnerText)".Trim()) }
+        foreach ($o in @($root.SelectNodes('optionsets/optionset'))) {
+            $on = & $lc $o.GetAttribute('Name')
+            if (-not $Filter.Choices.ContainsKey($on)) { continue }
+            if ($used.Contains($on)) { & $note 'kept' 'Choice' $on "$($Filter.Choices[$on]), but a migrated column uses it"; continue }
+            & $drop $o; [void]$rmChoices.Add($on); & $note 'removed' 'Choice' $on $Filter.Choices[$on]
+        }
+        foreach ($w in @($root.SelectNodes('Workflows/Workflow'))) {
+            $wid = & $gid $w.GetAttribute('WorkflowId')
+            if (-not ($wid -and $outIds.ContainsKey($wid))) { continue }
+            foreach ($fn in 'JsonFileName', 'XamlFileName') { $f = & $text $w $fn; if ($f) { $rmFiles.Add($f.TrimStart('/')) } }
+            & $drop $w; [void]$rmIds.Add($wid); & $note 'removed' 'Process' $w.GetAttribute('Name') $outIds[$wid]
+        }
+        foreach ($w in @($root.SelectNodes('WebResources/WebResource'))) {
+            $wid = & $gid (& $text $w 'WebResourceId')
+            if (-not ($wid -and $outIds.ContainsKey($wid))) { continue }
+            $f = & $text $w 'FileName'; if ($f) { $rmFiles.Add($f.TrimStart('/')) }
+            & $drop $w; [void]$rmIds.Add($wid); & $note 'removed' 'Web resource' (& $text $w 'Name') $outIds[$wid]
+        }
+        foreach ($r in @($root.SelectNodes('Roles/Role'))) {
+            $rid = & $gid $r.GetAttribute('id')
+            if ($rid -and $outIds.ContainsKey($rid)) { & $drop $r; [void]$rmIds.Add($rid); & $note 'removed' 'Security role' $r.GetAttribute('name') $outIds[$rid] }
+        }
+
+        # solution.xml: root components that were removed, and missing dependencies of what was removed or trimmed
+        $removed = {
+            param($n)
+            $t = $n.GetAttribute('type'); $sn = & $lc $n.GetAttribute('schemaName'); $ps = & $lc $n.GetAttribute('parentSchemaName'); $id = & $gid $n.GetAttribute('id')
+            switch ($t) {
+                '1' { return $rmTables.Contains($sn) }
+                '2' { return $rmTables.Contains($ps) -or $rmCols.Contains("$ps.$sn") }
+                '9' { return $rmChoices.Contains($sn) }
+                '10' { return $rmRels.Contains($sn) }
+                default { return [bool](($id -and $rmIds.Contains($id)) -or ($ps -and $rmTables.Contains($ps))) }
+            }
+        }
+        $leftOutRef = {
+            param($n)
+            $t = $n.GetAttribute('type'); $sn = & $lc $n.GetAttribute('schemaName'); $ps = & $lc $n.GetAttribute('parentSchemaName'); $id = & $gid $n.GetAttribute('id')
+            if ($ps -and $gone.ContainsKey($ps)) { return $true }
+            switch ($t) {
+                '1' { return $gone.ContainsKey($sn) }
+                '2' { return $cols.ContainsKey("$ps.$sn") }
+                '10' { return $rels.ContainsKey($sn) }
+                default { return [bool]($id -and ($Filter.ComponentIds.Contains($id) -or $rmIds.Contains($id))) }
+            }
+        }
+        $man = $sx.DocumentElement.SelectSingleNode('SolutionManifest')
+        $rootsRemoved = 0; $depsRemoved = 0
+        foreach ($rc in @($man.SelectNodes('RootComponents/RootComponent'))) { if (& $removed $rc) { & $drop $rc; $rootsRemoved++ } }
+        foreach ($md in @($man.SelectNodes('MissingDependencies/MissingDependency'))) {
+            $req = $md.SelectSingleNode('Required'); $dep = $md.SelectSingleNode('Dependent')
+            if (-not $dep) { continue }
+            $dt = $dep.GetAttribute('type'); $did = & $gid $dep.GetAttribute('id')
+            $gone2 = & $removed $dep
+            $trim = $req -and (& $leftOutRef $req) -and ((($dt -in '24', '26', '60') -and $did -and $trimmed.Contains($did)) -or ($dt -in '62', '80' -and $appsTrimmed))
+            if ($gone2 -or $trim) { & $drop $md; $depsRemoved++ }
+        }
+
+        $changed = $report.Count -or $rootsRemoved -or $depsRemoved
+        if ($changed) {
+            $writeXml = {
+                param([string]$Entry, $Doc)
+                $z.GetEntry($Entry).Delete()
+                $w = [IO.StreamWriter]::new($z.CreateEntry($Entry).Open(), [Text.UTF8Encoding]::new($true))
+                try { $Doc.Save($w) } finally { $w.Dispose() }
+            }
+            & $writeXml 'customizations.xml' $cx
+            & $writeXml 'solution.xml' $sx
+            foreach ($f in $rmFiles) { $ze = $z.GetEntry($f); if ($ze) { $ze.Delete() } }
+        }
+    }
+    finally { $z.Dispose() }
+    $file = $null
+    if ($report.Count) {
+        New-Item -ItemType Directory -Force -Path $StateFolder | Out-Null
+        $file = Join-Path $StateFolder ('transit-{0}-{1}.csv' -f $solName, (Get-Date -Format 'yyyyMMdd-HHmmss'))
+        $report | Export-Csv $file -NoTypeInformation -Encoding utf8
+    }
+    [pscustomobject]@{ Solution = $solName; Removed = @($report | Where-Object Action -eq 'removed').Count; Trimmed = @($report | Where-Object Action -eq 'trimmed').Count
+        Kept = @($report | Where-Object Action -eq 'kept').Count; RootComponentsRemoved = $rootsRemoved; MissingDependenciesRemoved = $depsRemoved; Report = $file; Rows = $report
+    }
 }
 
 function Test-MigZipDependencies {
@@ -1639,9 +2055,10 @@ function Test-MigZipDependencies {
     .DESCRIPTION
       Every exported solution lists, in solution.xml, the components it needs that it doesn't contain, with the solution
       each comes from. This is the platform's final word on what the import needs, so it catches anything the dependency
-      records didn't. Returns one line per problem (empty when the import has what it needs).
+      records didn't. Returns one line per problem, naming what needs the missing component (empty when the import has
+      what it needs). With -Filter (v1.5.2), a component that's left out on purpose is reported with why and what to do.
     #>
-    param([Parameter(Mandatory)][string]$Zip, [Parameter(Mandatory)][string]$TargetUrl)
+    param([Parameter(Mandatory)][string]$Zip, [Parameter(Mandatory)][string]$TargetUrl, $Filter)
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $z = [IO.Compression.ZipFile]::OpenRead((Resolve-Path $Zip))
     try { $r = [IO.StreamReader]::new($z.GetEntry('solution.xml').Open()); [xml]$x = $r.ReadToEnd(); $r.Close() } finally { $z.Dispose() }
@@ -1650,27 +2067,59 @@ function Test-MigZipDependencies {
     $tgtSols = @{}; foreach ($s in (Get-DvAll -OrgUrl $TargetUrl -Path 'solutions?$select=uniquename,version')) { $tgtSols[$s.uniquename] = $s.version }
     $tgtTables = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($e in (Get-DvAll -OrgUrl $TargetUrl -Path 'EntityDefinitions?$select=LogicalName')) { [void]$tgtTables.Add($e.LogicalName) }
-    $bySolution = @{}; $tablesMissing = @{}
+    # attributes vary by component type, so read them with GetAttribute ('' when missing)
+    $label = {
+        param($n)
+        if (-not $n) { return 'something' }
+        $t = $n.GetAttribute('type'); $kind = if ($t -match '^\d+$' -and $script:ComponentKinds.ContainsKey([int]$t)) { $script:ComponentKinds[[int]$t].ToLower() } else { "component type $t" }
+        $name = foreach ($a in 'schemaName', 'displayName', 'id') { if ($n.GetAttribute($a)) { $n.GetAttribute($a); break } }
+        $parent = foreach ($a in 'parentSchemaName', 'parentDisplayName') { if ($n.GetAttribute($a)) { $n.GetAttribute($a); break } }
+        "$kind $name$(if ($parent) { " on $parent" })"
+    }
+    $leftOutWhy = {
+        param($n)
+        if (-not $Filter -or -not $n) { return $null }
+        $t = $n.GetAttribute('type'); $sn = $n.GetAttribute('schemaName').ToLowerInvariant(); $ps = $n.GetAttribute('parentSchemaName').ToLowerInvariant()
+        if ($t -eq '1' -and $Filter.Tables.ContainsKey($sn)) { return $Filter.Tables[$sn] }
+        if ($t -eq '2' -and $Filter.Columns.ContainsKey("$ps.$sn")) { return "it's a lookup to a table that isn't migrated: $($Filter.Columns["$ps.$sn"])" }
+        if ($t -eq '10' -and $Filter.Relationships.ContainsKey($sn)) { return "it's a relationship with a table that isn't migrated: $($Filter.Relationships[$sn])" }
+        if ($ps -and $Filter.Tables.ContainsKey($ps)) { return $Filter.Tables[$ps] }
+        return $null
+    }
+    $bySolution = @{}; $tablesMissing = @{}; $leftOutUses = [System.Collections.Generic.List[string]]::new()
     foreach ($m in $missing) {
-        # attributes vary by component type, so read them with GetAttribute ('' when missing)
         $req = $m.SelectSingleNode('Required'); $dep = $m.SelectSingleNode('Dependent')
         if (-not $req) { continue }
         $rv = @{}; foreach ($a in 'solution', 'type', 'schemaName', 'displayName', 'id') { $rv[$a] = $req.GetAttribute($a) }
-        $depName = if (-not $dep) { '' } elseif ($dep.GetAttribute('schemaName')) { $dep.GetAttribute('schemaName') } elseif ($dep.GetAttribute('displayName')) { $dep.GetAttribute('displayName') } else { $dep.GetAttribute('id') }
+        $needer = & $label $dep
+        $why = & $leftOutWhy $req
+        if ($why) {
+            $line = "$needer needs $(& $label $req), which is left out ($why). Leave it out too (ExcludeComponents, or FlowNameExclude for a flow), or migrate that table"
+            if (-not $leftOutUses.Contains($line)) { $leftOutUses.Add($line) }
+            continue
+        }
         $solName = ($rv.solution -replace '\s*\([^)]*\)\s*$', '').Trim()
         if ($solName -in '', 'System', 'Basic') { continue }
         if ($solName -eq 'Active') {
-            if ($rv.type -eq '1' -and $rv.schemaName -and -not $tgtTables.Contains($rv.schemaName)) { $tablesMissing[$rv.schemaName] = $depName }
+            if ($rv.type -eq '1' -and $rv.schemaName -and -not $tgtTables.Contains($rv.schemaName)) {
+                if (-not $tablesMissing.ContainsKey($rv.schemaName)) { $tablesMissing[$rv.schemaName] = [System.Collections.Generic.List[string]]::new() }
+                if (-not $tablesMissing[$rv.schemaName].Contains($needer)) { $tablesMissing[$rv.schemaName].Add($needer) }
+            }
             continue
         }
         if ($tgtSols.ContainsKey($solName)) { continue }
-        if (-not $bySolution.ContainsKey($solName)) { $bySolution[$solName] = [System.Collections.Generic.List[string]]::new() }
+        if (-not $bySolution.ContainsKey($solName)) { $bySolution[$solName] = [ordered]@{} }
         $what = if ($rv.schemaName) { $rv.schemaName } elseif ($rv.displayName) { $rv.displayName } else { $rv.id }
-        if ($what -and -not $bySolution[$solName].Contains($what)) { $bySolution[$solName].Add($what) }
+        if ($what) { if (-not $bySolution[$solName].Contains($what)) { $bySolution[$solName][$what] = [System.Collections.Generic.List[string]]::new() }; if (-not $bySolution[$solName][$what].Contains($needer)) { $bySolution[$solName][$what].Add($needer) } }
     }
+    $sample = { param($list) $a = @($list); (@($a | Select-Object -First 3) -join '; ') + $(if ($a.Count -gt 3) { "; and $($a.Count - 3) more" } else { '' }) }
     $problems = @()
-    foreach ($s in $bySolution.Keys) { $problems += "needs $($bySolution[$s].Count) component(s) from solution $s, which isn't in the target (for example $((@($bySolution[$s]) | Select-Object -First 3) -join ', ')). Install it in the target or add its managed .zip to VendorZips." }
-    foreach ($t in $tablesMissing.Keys) { $problems += "needs table $t (unmanaged in the source), which isn't in the target yet; $($tablesMissing[$t]) depends on it. Run -Phase Dependencies to see where it's packaged." }
+    foreach ($s in $bySolution.Keys) {
+        $needs = @($bySolution[$s].Keys | ForEach-Object { "$_ (needed by $(& $sample $bySolution[$s][$_]))" })
+        $problems += "needs $($needs.Count) component(s) from solution $s, which isn't in the target: $($needs -join ' | '). Install $s in the target, add its managed .zip to VendorZips, list it in IgnoreSolutions to leave it out, or leave out what needs it."
+    }
+    foreach ($t in $tablesMissing.Keys) { $problems += "needs table $t (unmanaged in the source), which isn't in the target yet; needed by $(& $sample $tablesMissing[$t]). Run -Phase Dependencies to see where it's packaged, or leave out what needs it." }
+    foreach ($l in $leftOutUses) { $problems += $l }
     return $problems
 }
 
@@ -1742,7 +2191,16 @@ function Test-MigrationCoverage {
             $tgtMembers = Get-MigSolutionMembers $TargetUrl $Transport[$b]
             if ($null -eq $tgtMembers) { & $row 'Customizations' 'Solution' $Transport[$b] 'not in target' $true $deploy "$($srcMembers[$b].Count) component(s) packaged in the source"; continue }
             $tgtKeys = Get-MigKeySet $tgtIndex $tgtMembers
-            foreach ($id in $srcMembers[$b].Keys) { if (-not $tgtKeys.Contains((Get-MigComponentKey $srcIndex $id))) { & $row 'Customizations' (& $kindOf $srcMembers[$b][$id]) (& $nameOf $id) 'not in target' $true $deploy "in $($Transport[$b]) in the source" } }
+            foreach ($id in $srcMembers[$b].Keys) {
+                if ($tgtKeys.Contains((Get-MigComponentKey $srcIndex $id))) { continue }
+                # left out by the settings but still in the source transport solution from an earlier run: removed from the
+                # exported copy, so it's expected to be missing (v1.5.2)
+                if ($Plan.ExcludedIds.Contains($id) -or $Plan.ExcludeKeys.Contains($id) -or $Plan.Ignored.ContainsKey($id) -or ($Plan.LeftOut -and $Plan.LeftOut.Ids.Contains($id))) {
+                    & $row 'Customizations' (& $kindOf $srcMembers[$b][$id]) (& $nameOf $id) 'left out' $false 'Left out by the settings; removed from the exported copy before the import' "in $($Transport[$b]) in the source from an earlier run"
+                    continue
+                }
+                & $row 'Customizations' (& $kindOf $srcMembers[$b][$id]) (& $nameOf $id) 'not in target' $true $deploy "in $($Transport[$b]) in the source"
+            }
         }
         # 5. your solutions in the target, with the same components
         foreach ($cs in $Scope.CustomerSolutions) {
@@ -1750,7 +2208,7 @@ function Test-MigrationCoverage {
             if ($null -eq $tgtMembers) { & $row 'Your solutions' 'Solution' $cs.UniqueName 'not in target' $true $deploy "publisher $($cs.Publisher), version $($cs.Version)"; continue }
             $tgtKeys = Get-MigKeySet $tgtIndex $tgtMembers
             foreach ($m in @($Plan.Members[$cs.UniqueName])) {
-                if ($m.Bucket -notin 'Core', 'Apps' -or $Plan.ExcludedIds.Contains($m.Id) -or $Plan.Ignored.ContainsKey($m.Id) -or $tgtKeys.Contains((Get-MigComponentKey $srcIndex $m.Id))) { continue }
+                if ($m.Bucket -notin 'Core', 'Apps' -or $Plan.ExcludedIds.Contains($m.Id) -or $Plan.Ignored.ContainsKey($m.Id) -or ($Plan.LeftOut -and $Plan.LeftOut.Ids.Contains($m.Id)) -or $tgtKeys.Contains((Get-MigComponentKey $srcIndex $m.Id))) { continue }
                 & $row 'Your solutions' $m.Kind $m.Name 'not in target solution' $true $deploy "solution $($cs.UniqueName)"
             }
         }
@@ -1840,6 +2298,7 @@ function Copy-CustomerSolutions {
             $key = Get-MigComponentKey $srcIndex $m.Id
             $status = if ($Plan.ExcludedIds.Contains($m.Id)) { 'excluded' }
             elseif ($Plan.Ignored.ContainsKey($m.Id)) { 'ignored (IgnoreSolutions)' }
+            elseif ($Plan.LeftOut -and $Plan.LeftOut.Ids.Contains($m.Id)) { 'left out (points at a table that isn''t migrated; see left-out-references.csv)' }
             elseif ($m.Bucket -eq 'Skip') { 'not copied (environment-specific value)' }
             elseif ($m.Bucket -eq 'NotCovered') { 'not copied (not covered by the toolkit)' }
             elseif ($m.Bucket -eq 'Automation' -and -not $IncludeAutomation) { 'pending (arrives with the Automation solution at cutover)' }
@@ -1994,6 +2453,8 @@ function Deploy-MigrationSolutions {
          target if they're missing or older.
       2. Bumps the revision number of each migration solution in the source, exports it unmanaged with PAC CLI,
          and imports it unmanaged into the target (customizations are held the same way as in the source).
+         With -Filter (v1.5.2), what the settings leave out is first removed from the exported copy (Edit-MigTransportZip);
+         the transport solutions in the source are never emptied or edited.
       3. With -RewriteFlowConnections, flows in the exported zip that use embedded (personal) connections are bound
          to the connection references packaged in the same solution, in transit. Source flows aren't edited.
       4. With -SettingsFile, connection references and environment variables are set during import
@@ -2003,8 +2464,8 @@ function Deploy-MigrationSolutions {
 
     .EXAMPLE
       .\Deploy-MigrationSolutions.ps1 -SourceUrl https://contoso.crm.dynamics.com -TargetUrl https://contoso-full.crm.dynamics.com `
-          -Solutions PQCore,PQApps -VendorZip .\vendor\IntegrationFlag_managed.zip
-      .\Deploy-MigrationSolutions.ps1 ... -Solutions PQAutomation -RewriteFlowConnections -SettingsFile .\cfg\pq.target.settings.json
+          -Solutions MigrationCore,MigrationApps -VendorZip .\vendor\ContosoPartner_managed.zip
+      .\Deploy-MigrationSolutions.ps1 ... -Solutions MigrationAutomation -RewriteFlowConnections -SettingsFile .\cfg\target.settings.json
     #>
     [CmdletBinding()]
     param(
@@ -2017,6 +2478,7 @@ function Deploy-MigrationSolutions {
         [switch]$RewriteFlowConnections,
         [switch]$ActivateFlows,
         [switch]$SkipExport,
+        $Filter,
         [string]$StateFolder = '.\migration-state',
         [string]$TenantId = 'organizations',
         [string]$TokenCommand
@@ -2073,6 +2535,15 @@ function Deploy-MigrationSolutions {
             Invoke-Pac @('solution', 'export', '--environment', $SourceUrl, '--name', $s, '--path', $zip, '--overwrite', '--async', '--max-async-wait-time', '60') | Out-Null
             Write-MigLog ("Exported {0} {1} ({2:n1} MB) in {3}s" -f $s, $nv, ((Get-Item $zip).Length / 1MB), [int]$sw.Elapsed.TotalSeconds) 'Success'
         }
+        if ($Filter) {
+            # what the settings leave out, removed from the exported copy only (the source isn't changed)
+            $t = Edit-MigTransportZip -Zip $zip -Filter $Filter -StateFolder $StateFolder
+            if ($t.Removed -or $t.Trimmed -or $t.MissingDependenciesRemoved) {
+                Write-MigLog ("Left out of {0} in the exported copy (the source is unchanged): {1} component(s) removed, {2} form(s) or view(s) trimmed, {3} missing dependenc(ies) resolved. Details: {4}" -f `
+                        $s, $t.Removed, $t.Trimmed, $t.MissingDependenciesRemoved, $t.Report) 'Success'
+            }
+            foreach ($k in @($t.Rows | Where-Object Action -eq 'kept')) { Write-MigLog "Kept $($k.Kind) $($k.Name) in $($s): $($k.Why)" 'Warning' }
+        }
         if ($RewriteFlowConnections) {
             $z = [IO.Compression.ZipFile]::Open($zip, 'Update')
             try {
@@ -2110,10 +2581,10 @@ function Deploy-MigrationSolutions {
             finally { $z.Dispose() }
         }
         # The export lists what it needs that it doesn't contain; make sure the target has it before importing.
-        $zipProblems = @(Test-MigZipDependencies -Zip $zip -TargetUrl $TargetUrl)
+        $zipProblems = @(Test-MigZipDependencies -Zip $zip -TargetUrl $TargetUrl -Filter $Filter)
         if ($zipProblems.Count) {
             foreach ($zp in $zipProblems) { Write-MigLog "$s $zp" 'Error' }
-            throw "$s wasn't imported because the target is missing what it needs: $($zipProblems[0])$(if ($zipProblems.Count -gt 1) { " (and $($zipProblems.Count - 1) more in the log)" })"
+            throw "$s wasn't imported because the target is missing what it needs ($($zipProblems.Count) problem(s), each in the log above): $($zipProblems[0])"
         }
         $importArgs = @('solution', 'import', '--environment', $TargetUrl, '--path', $zip, '--async', '--max-async-wait-time', '90', '--publish-changes')
         if ($SettingsFile) { $importArgs += @('--settings-file', (Resolve-Path $SettingsFile)) }
@@ -2329,12 +2800,12 @@ function Sync-DataverseData {
       - Updates are source-wins: keep the target closed to users until cutover.
 
     .EXAMPLE
-      .\Sync-DataverseData.ps1 -SourceUrl ... -TargetUrl ... -TablePrefix cr189_,cr437_ -IncludeNotes -IncludeShares -DryRun
+      .\Sync-DataverseData.ps1 -SourceUrl ... -TargetUrl ... -TablePrefix cr123_,contoso_ -IncludeNotes -IncludeShares -DryRun
       Shows the planned creates, updates, and deletes without changing either org.
 
     .EXAMPLE
       .\Sync-DataverseData.ps1 -SourceUrl https://contoso.crm.dynamics.com -TargetUrl https://contoso-full.crm.dynamics.com `
-          -TablePrefix cr189_,cr437_ -IncludeNotes -IncludeShares
+          -TablePrefix cr123_,contoso_ -IncludeNotes -IncludeShares
       Run it again any time to apply only the changes since the previous run.
 
     .EXAMPLE
@@ -2358,6 +2829,7 @@ function Sync-DataverseData {
         [switch]$DeleteTargetOnlyRows,
         [ValidateRange(0, 100)][int]$MaxDeletePercent = 10,
         [switch]$EnableChangeTracking,
+        [string[]]$LeftOutColumns = @(),
         [int]$BatchSize = 500,
         [int]$ThrottleLimit = 6,
         [string]$TenantId = 'organizations',
@@ -2477,12 +2949,17 @@ function Sync-DataverseData {
     # ---------------------------------------------------------------- columns and waves
     $plan = @{}
     $schemaGaps = [System.Collections.Generic.List[object]]::new()
+    # lookups left out because they point at tables that aren't migrated (v1.5.2): not copied, and not reported as gaps
+    $leftOutSet = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($c in @($LeftOutColumns)) { if ($c) { [void]$leftOutSet.Add("$c".Trim()) } }
+    $leftOutSeen = [System.Collections.Generic.List[string]]::new()
     foreach ($t in $Tables) {
         $sa = @{}; foreach ($a in $src[$t].Attributes) { $sa[$a.LogicalName] = $a }
         $ta = @{}; foreach ($a in $tgt[$t].Attributes) { $ta[$a.LogicalName] = $a }
         # Source columns the target doesn't have (added after the last deploy) can't be copied: report them, don't skip silently.
         foreach ($a in $src[$t].Attributes) {
             $n = $a.LogicalName
+            if ($leftOutSet.Contains("$t.$n")) { $leftOutSeen.Add("$t.$n"); continue }
             if ($ta.ContainsKey($n) -or $n -in $SkipColumns -or $a.IsPrimaryId -or $a.AttributeOf -or $n.EndsWith('_base') -or -not ($a.IsValidForCreate -or $a.IsValidForUpdate)) { continue }
             if ($a.SourceType -in 1, 2 -or $a.AttributeType -in 'Virtual', 'EntityName', 'CalendarRules', 'PartyList', 'ManagedProperty', 'Owner') { continue }
             $schemaGaps.Add([pscustomobject]@{ Table = $t; Column = $n; Type = "$($a.AttributeType)" })
@@ -2490,7 +2967,7 @@ function Sync-DataverseData {
         $cols = [System.Collections.Generic.List[object]]::new()
         foreach ($a in $tgt[$t].Attributes) {
             $n = $a.LogicalName
-            if (-not $sa.ContainsKey($n) -or $n -in $SkipColumns -or $a.IsPrimaryId -or $a.AttributeOf -or $n.EndsWith('_base')) { continue }
+            if (-not $sa.ContainsKey($n) -or $n -in $SkipColumns -or $a.IsPrimaryId -or $a.AttributeOf -or $n.EndsWith('_base') -or $leftOutSet.Contains("$t.$n")) { continue }
             if (-not ($a.IsValidForCreate -or $a.IsValidForUpdate)) { continue }
             if ($a.SourceType -in 1, 2) { continue }
             if ($a.AttributeType -in 'Virtual', 'EntityName', 'CalendarRules', 'PartyList', 'ManagedProperty', 'Owner') { continue }
@@ -2517,6 +2994,9 @@ function Sync-DataverseData {
         }
     }
     $ordered = @($Tables | Sort-Object { $wave[$_] }, { $_ })
+    if ($leftOutSeen.Count) {
+        Write-MigLog ("{0} lookup column(s) not copied on purpose: they point at tables that aren't migrated (left-out-references.csv): {1}" -f $leftOutSeen.Count, ($leftOutSeen -join ', '))
+    }
     if ($schemaGaps.Count) {
         $schemaGaps | Export-Csv -Path (Join-Path $StateFolder "missing-columns-$runId.csv") -NoTypeInformation -Encoding utf8
         Write-MigLog ("{0} source column(s) don't exist in the target and can't be copied until they're deployed (run -Phase Prepare): {1}" -f `
@@ -2849,7 +3329,7 @@ function Compare-DataverseEnvironments {
       Plus notes (annotations) and explicit shares on in-scope tables.
 
     .EXAMPLE
-      .\Compare-DataverseEnvironments.ps1 -SourceUrl ... -TargetUrl ... -TablePrefix cr189_,cr437_ -OutFolder .\reconciliation
+      .\Compare-DataverseEnvironments.ps1 -SourceUrl ... -TargetUrl ... -TablePrefix cr123_,contoso_ -OutFolder .\reconciliation
     #>
     [CmdletBinding()]
     param(
@@ -2860,6 +3340,7 @@ function Compare-DataverseEnvironments {
         [string]$OutFolder = '.\reconciliation',
         [string]$Title = 'Dataverse migration reconciliation',
         [object[]]$Coverage,
+        [string[]]$LeftOutColumns = @(),
         [string]$TenantId = 'organizations',
         [string]$TokenCommand
     )
@@ -2868,6 +3349,9 @@ function Compare-DataverseEnvironments {
     if ($TablePrefix) { $TablePrefix = @($TablePrefix | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
     Set-StrictMode -Version Latest
     $ErrorActionPreference = 'Stop'
+    # lookups left out because they point at tables that aren't migrated (v1.5.2) aren't compared or counted as missing
+    $leftOutSet = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($c in @($LeftOutColumns)) { if ($c) { [void]$leftOutSet.Add("$c".Trim()) } }
     $SourceUrl = $SourceUrl.TrimEnd('/'); $TargetUrl = $TargetUrl.TrimEnd('/')
     $runId = Get-Date -Format 'yyyyMMdd-HHmmss'
     New-Item -ItemType Directory -Force -Path $OutFolder | Out-Null
@@ -2915,7 +3399,7 @@ function Compare-DataverseEnvironments {
         $ta = @{}; foreach ($a in $tm.Attributes) { $ta[$a.LogicalName] = $a }
         $missingCols = @(foreach ($a in $sm.Attributes) {
                 $n = $a.LogicalName
-                if ($ta.ContainsKey($n) -or $n -in $skip -or $n -in 'statecode', 'statuscode' -or $a.IsPrimaryId -or $a.AttributeOf -or $n.EndsWith('_base')) { continue }
+                if ($ta.ContainsKey($n) -or $n -in $skip -or $n -in 'statecode', 'statuscode' -or $a.IsPrimaryId -or $a.AttributeOf -or $n.EndsWith('_base') -or $leftOutSet.Contains("$t.$n")) { continue }
                 if (-not ($a.IsValidForCreate -or $a.IsValidForUpdate) -or $a.SourceType -in 1, 2) { continue }
                 if ($a.AttributeType -in 'Virtual', 'EntityName', 'CalendarRules', 'PartyList', 'ManagedProperty', 'Owner') { continue }
                 $n
@@ -2923,7 +3407,7 @@ function Compare-DataverseEnvironments {
         foreach ($n in $missingCols) { $diffs.Add([pscustomobject]@{ Table = $t; Id = ''; Check = 'column not in target'; Columns = $n }) }
         $cols = @(foreach ($a in $sm.Attributes) {
                 $n = $a.LogicalName
-                if (-not $ta.ContainsKey($n) -or $n -in $skip -or $n -in 'statecode', 'statuscode' -or $a.IsPrimaryId -or $a.AttributeOf -or $n.EndsWith('_base')) { continue }
+                if (-not $ta.ContainsKey($n) -or $n -in $skip -or $n -in 'statecode', 'statuscode' -or $a.IsPrimaryId -or $a.AttributeOf -or $n.EndsWith('_base') -or $leftOutSet.Contains("$t.$n")) { continue }
                 if (-not ($a.IsValidForCreate -or $a.IsValidForUpdate) -or $a.SourceType -in 1, 2) { continue }
                 if ($a.AttributeType -in 'Virtual', 'EntityName', 'CalendarRules', 'PartyList', 'ManagedProperty', 'Owner') { continue }
                 $isLookup = $a.AttributeType -in 'Lookup', 'Customer'
@@ -3123,10 +3607,15 @@ $ConfigTemplate = @'
                                                                       # (components with your prefixes are still packaged)
     IgnoreSolutions     = @()                                         # solutions (managed or unmanaged) to leave out completely, by unique name: their
                                                                       # components, the tables' columns/forms/views and rows aren't moved, and a managed
-                                                                      # one isn't required in the target. Anything still migrated that needs them stops
-                                                                      # at -Phase Dependencies unless the target already has the solution.
+                                                                      # one isn't required in the target. Lookups and relationships on migrated tables
+                                                                      # that point at its tables are left out too (left-out-references.csv). Anything
+                                                                      # else still migrated that needs them (a flow, for example) stops at -Phase
+                                                                      # Dependencies unless the target already has the solution.
     ExcludePrefixes     = @()                                         # publisher prefixes to leave out, e.g. 'test_'
-    ExcludeComponents   = @()                                         # components to leave out, by name or ID (see the coverage report)
+    ExcludeComponents   = @()                                         # components to leave out, by name or ID (see the coverage report); IDs with or
+                                                                      # without braces. Entries that match nothing are listed as a warning.
+    DropLookupsToLeftOutTables = $true                                # $false: a lookup or relationship to a table that isn't migrated (IgnoreSolutions,
+                                                                      # ExcludeComponents, ExcludePrefixes) stops -Phase Dependencies instead of being left out
     CoreSolution        = 'MigrationCore'                             # tables, columns, choices, forms, views, web resources, security roles
     AppsSolution        = 'MigrationApps'                             # canvas and model-driven apps
     AutomationSolution  = 'MigrationAutomation'                       # flows, processes, connection references, environment variables, plug-ins
@@ -3221,7 +3710,10 @@ function Get-Cfg([string]$Name, $Default) {
 }
 function Get-CfgList([string]$Name) {
     if (-not $Cfg.ContainsKey($Name) -or $null -eq $Cfg[$Name]) { return , @() }
-    return , @($Cfg[$Name] | ForEach-Object { "$_" -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    # a list (@('a', 'b')) is taken as written, so names with commas work (flow names, v1.5.2); a single 'a,b' string is split
+    $v = $Cfg[$Name]
+    $parts = if ($v -is [array]) { @($v | ForEach-Object { "$_" }) } else { @("$v" -split ',') }
+    return , @($parts | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 }
 function Resolve-CfgPath([string]$Path) {
     if (-not $Path) { return '' }
@@ -3271,9 +3763,16 @@ function Step-Dependencies([switch]$StopOnBlocking) {
     # Dependency graph of everything packaged (Resolve-MigrationDependencies), once per run.
     if (-not $script:MigDeps) {
         $vz = @(Get-CfgList VendorZips | ForEach-Object { Resolve-CfgPath $_ })
-        $d = Resolve-MigrationDependencies -SourceUrl $Src -TargetUrl $Tgt -Plan (Get-MigPlan -WithFlowConnectors) -Scope (Get-MigScope) -VendorZip $vz -StateFolder $State
+        $d = Resolve-MigrationDependencies -SourceUrl $Src -TargetUrl $Tgt -Plan (Get-MigPlan -WithFlowConnectors) -Scope (Get-MigScope) -VendorZip $vz -StateFolder $State `
+            -DropLookupsToLeftOutTables ([bool](Get-Cfg DropLookupsToLeftOutTables $true))
         $script:MigDeps = $d
         Write-RunLog ("Dependencies: {0} link(s) between packaged components; {1} component(s) pulled in because something packaged needs them; {2} moved to an earlier transport solution; {3} built on a managed solution" -f $d.Edges, $d.PulledIn, $d.Moved, $d.BuiltOnManaged)
+        if (@($d.LeftOut).Count) {
+            $byTable = @($d.LeftOut | Group-Object PointsAt | Sort-Object Name | ForEach-Object { "$($_.Name) ($($_.Count))" }) -join ', '
+            Write-RunLog ("Left out because they point at tables that aren't migrated (removed from the exported copy before the import; the source is unchanged): {0} lookup column(s), {1} relationship(s); pointing at {2}. Details: {3}" -f `
+                    @($d.LeftOut | Where-Object Kind -eq 'Column').Count, @($d.LeftOut | Where-Object Kind -eq 'Relationship').Count, $byTable, $d.LeftOutReport) 'Warning'
+        }
+        foreach ($nm in @($d.ExcludeNoMatch)) { Write-RunLog "ExcludeComponents entry '$nm' matches no component in the source, so it leaves nothing out. Use the name or ID from the coverage report (tables: logical name; columns: table.column)." 'Warning' }
         foreach ($p in @($d.Prerequisites | Sort-Object Microsoft, Solution)) {
             Write-RunLog ("  needs managed solution {0} {1}{2}: {3} ({4} component(s))" -f $p.Solution, $p.Version, $(if ($p.Microsoft) { ' (Microsoft)' } else { '' }), $p.Status, $p.NeededBy) $(if ($p.Status -like 'MISSING*') { 'Error' } else { 'Info' })
         }
@@ -3324,6 +3823,8 @@ function Get-DataScopeInfo {
     $scope = Get-MigScope
     $exclude = Get-CfgList ExcludeTables
     $all = @(Get-DvAll -OrgUrl $Src -Path 'EntityDefinitions?$select=LogicalName,MetadataId,IsIntersect,TableType&$filter=IsCustomEntity eq true')
+    $customNames = [System.Collections.Generic.HashSet[string]]::new([string[]]@($all | ForEach-Object LogicalName), [StringComparer]::OrdinalIgnoreCase)
+    foreach ($x in @($exclude | Where-Object { -not $customNames.Contains($_) })) { Write-RunLog "ExcludeTables entry '$x' isn't a custom table in the source, so it leaves nothing out. Use the table's logical name (for example cr123_project)." 'Warning' }
     $ignoredTables = @($all | Where-Object { $scope.IgnoredTableIds.Contains("$($_.MetadataId)") } | ForEach-Object LogicalName | Sort-Object)
     $info = [pscustomobject]@{ Tables = @(); Source = ''; MissingInTarget = @(); NotInScope = @(); Excluded = @(); Ignored = $ignoredTables }
     $cli = @($Tables | ForEach-Object { "$_" -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
@@ -3386,6 +3887,8 @@ function Step-Deploy([string[]]$Names, [switch]$WithVendor, [switch]$Automation)
     Assert-Pac
     $p = @{ Solutions = $Names; OutFolder = (Resolve-CfgPath (Get-Cfg OutFolder '.\out')) }
     if ($WithVendor) { $p.VendorZip = @((Step-Dependencies).VendorOrder) }
+    # what this run's settings leave out is removed from the exported copies (v1.5.2)
+    if ($script:MigPlan) { $p.Filter = Get-MigTransitFilter $script:MigPlan }
     if ($Automation) {
         $p.RewriteFlowConnections = $true
         $sf = Resolve-CfgPath (Get-Cfg AutomationSettingsFile '')
@@ -3404,6 +3907,9 @@ function Step-CustomerSolutions([switch]$IncludeAutomation) {
 }
 function Step-Coverage([string]$OutFile, [switch]$CheckTarget, [switch]$WithData) {
     $script:Ctx.LogFile = $script:RunLog
+    # the target check needs what's left out on purpose (v1.5.2); the dependency check is read-only and runs once per run
+    if ($CheckTarget -and -not $script:MigDeps) { $null = Step-Dependencies }
+    $script:Ctx.LogFile = $script:RunLog
     $zips = Get-CfgList VendorZips
     $vendor = @($zips | ForEach-Object { $z = Resolve-CfgPath $_; if ($z -and (Test-Path $z)) { (Get-SolutionZipInfo $z).Name } })
     $ds = if ($WithData) { Get-DataScopeInfo } else { $null }
@@ -3419,9 +3925,19 @@ function Step-Security([switch]$FlowOwners) {
     $g = $script:MigLastSecurity
     if ($g -and $g.Gaps) { Write-RunLog "Security: $($g.Gaps) gap(s) to review in security-gaps.csv$(if ($g.FlowGaps) { " ($($g.FlowGaps) flow owners: re-run -Phase FlowOwners after connections exist)" })" 'Warning' }
 }
+function Get-MigLeftOutColumns {
+    # 'table.column' lookups left out because they point at tables that aren't migrated (v1.5.2): from this run's dependency
+    # check, or else from left-out-references.csv, written by the last Prepare or Dependencies run.
+    if ($script:MigPlan -and $script:MigPlan.LeftOut) { return @($script:MigPlan.LeftOut.Columns.Keys) }
+    $f = Join-Path $State 'left-out-references.csv'
+    if (Test-Path -LiteralPath $f) { return @(Import-Csv -LiteralPath $f | Where-Object Kind -eq 'Column' | ForEach-Object Name) }
+    return @()
+}
 function Step-Sync([switch]$SeedsOnly) {
     $script:MigLastSync = $null
     $p = @{} + (Get-DataScope)
+    $lo = @(Get-MigLeftOutColumns)
+    if ($lo.Count) { $p.LeftOutColumns = $lo }
     if ($SeedsOnly) { $p.SkipData = $true; $p.SetAutoNumberSeeds = $true }
     else {
         if (Get-Cfg IncludeNotes $true) { $p.IncludeNotes = $true }
@@ -3452,7 +3968,8 @@ function Step-Compare {
     $out = Join-Path $State ('reconciliation-{0}' -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
     $scope = Get-DataScope
     $cov = Step-Coverage -OutFile (Join-Path $out 'coverage.csv') -CheckTarget -WithData
-    $null = Compare-DataverseEnvironments @SrcTgt @Auth @scope -OutFolder $out -Title "Dataverse migration reconciliation ($Phase)" -Coverage @($cov.Rows)
+    $lo = @(Get-MigLeftOutColumns)
+    $null = Compare-DataverseEnvironments @SrcTgt @Auth @scope -OutFolder $out -Title "Dataverse migration reconciliation ($Phase)" -Coverage @($cov.Rows) -LeftOutColumns $lo
     $c = $script:MigLastCompare
     $core = $c.Missing + $c.Extra + $c.Content + $c.CreatedOn + $c.State + $c.Dangling + $c.MissingColumns + [Math]::Abs($c.NotesSource - $c.NotesTarget)
     $review = [System.Collections.Generic.List[string]]::new()

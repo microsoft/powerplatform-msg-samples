@@ -13,7 +13,7 @@ Everything is in one script, `Invoke-DataverseMigration.ps1`, driven by one sett
 | **APIs used** | [Dataverse Web API](https://learn.microsoft.com/power-apps/developer/data-platform/webapi/overview), Power Platform CLI solution commands, Power Platform admin API (adding users to the target) |
 | **Required permissions** | **System Administrator** in both environments, with the *Bypass custom business logic* privilege |
 | **Level** | Advanced |
-| **Version** | 1.5.1 |
+| **Version** | 1.5.2 |
 
 Before you start, run the [Dataverse migration diagnostics](../dataverse-migration-diagnostics/README.md) to inventory
 the source environment.
@@ -78,17 +78,21 @@ with what to do:
 | not included | Found but not taken on its own: a component with the prefix of a publisher that isn't yours, or a plug-in assembly or custom API outside your solutions. Add it to one of your solutions, or exclude it. |
 | data not copied | A custom table of yours that isn't in the data scope, or a table in scope that isn't in the target yet. |
 
-Any of these, and any source column the target doesn't have, makes the cutover GO/NO-GO gate say NO-GO. To leave
-something out on purpose, use `ExcludeSolutions`, `ExcludePrefixes`, `ExcludeComponents` (name or ID from the report),
-`FlowNameExclude`, or `ExcludeTables`. Excluded items stay in the report, marked not blocking. To leave a whole
-solution out, managed or unmanaged, list it in `IgnoreSolutions` (see [Ignoring a solution](#ignoring-a-solution)).
+Any of these, and any source column the target doesn't have (other than lookups left out on purpose, see
+[Ignoring a solution](#ignoring-a-solution)), makes the cutover GO/NO-GO gate say NO-GO. To leave something out on
+purpose, use `ExcludeSolutions`, `ExcludePrefixes`, `ExcludeComponents` (name or ID from the report; IDs with or without
+braces), `FlowNameExclude`, or `ExcludeTables`. Excluded items stay in the report, marked not blocking. An
+`ExcludeComponents` or `ExcludeTables` entry that matches nothing (a typo, or a display name instead of the logical
+name) is logged as a warning, and as "no match" in `dependency-report.csv`. Lists in the settings file are taken as
+written, so flow names that contain commas work in `FlowNameExclude`. To leave a whole solution out, managed or
+unmanaged, list it in `IgnoreSolutions` (see [Ignoring a solution](#ignoring-a-solution)).
 
 `DiscoverCustomizations = $false` turns discovery off and uses only `Prefixes` and `TablePrefixes` (v1.2 behavior).
 The coverage report still lists what that leaves out.
 
 ### Ignoring a solution
 
-`IgnoreSolutions = @('IntegrationFlag')` leaves that solution out of the migration completely:
+`IgnoreSolutions = @('ContosoConnector')` leaves that solution out of the migration completely:
 
 - Every component it owns is left out, even with one of your prefixes, and so are the columns, relationships, forms,
   views, and charts of its tables (including unmanaged ones added on top of a managed solution). Components it only
@@ -98,22 +102,42 @@ The coverage report still lists what that leaves out.
 - The rows of its tables aren't copied by **Sync** (even if they're listed in `Tables` or `-Tables`).
 - It isn't recreated in the target (unmanaged) or required there (managed): no `VendorZips` entry is needed.
 - Everything left out is in the packaging and coverage reports with status "ignored" (not blocking).
+- Lookups and relationships on tables that *do* move that point at its tables are left out too, because the import
+  can't create a lookup to a table the target doesn't have. So are the form fields, subgrids, quick views, navigation
+  links, and view columns that use them. They're listed in `left-out-references.csv` and removed from the exported copy
+  before the import. The source isn't changed, and **Sync** doesn't copy those lookup columns.
 
 `ExcludeSolutions` is narrower: the solution isn't recreated and its publisher doesn't count as yours because of it,
 but components with your prefixes in it are still packaged.
 
-Ignoring a solution doesn't remove what other components need from it. If something that *is* migrated (a lookup from
-one of your tables to one of its tables, a form, a flow) needs one of its components, `-Phase Dependencies` reports it
-as BLOCKING unless the target already has a solution with the same unique name. Then either put that solution in the
-target first (its managed .zip, or an unmanaged copy, imported however you like), also leave out what needs it
-(`ExcludeComponents`), or take it out of `IgnoreSolutions`.
+Ignoring a solution doesn't remove everything other components need from it. If something else that *is* migrated
+needs one of its components (a flow, business rule, calculated column, key, or chart that uses one of the left-out
+lookups, or one of its tables), `-Phase Dependencies` reports it as BLOCKING, by name, unless the target already has a
+solution with the same unique name. Then either also leave out what needs it (`ExcludeComponents` or
+`FlowNameExclude`), put that solution in the target first (its managed .zip, or an unmanaged copy, imported however
+you like), or take it out of `IgnoreSolutions`. Tables left out with `ExcludeComponents` or `ExcludePrefixes` are
+treated the same way. `DropLookupsToLeftOutTables = $false` makes every such lookup BLOCKING instead (the 1.5.1
+behavior).
+
+For example, with `IgnoreSolutions = @('ContosoConnector')`, where that solution owns `cr123_externalaccount`,
+`left-out-references.csv` might list:
+
+| Kind | Table | Name | PointsAt |
+| --- | --- | --- | --- |
+| Column | cr123_order | cr123_order.cr123_externalaccount | cr123_externalaccount |
+| Relationship | cr123_order | cr123_Order_ExternalAccount_cr123_ExtAcct | cr123_externalaccount |
+| Relationship | cr123_region | cr123_ExternalAccount_Region_cr123_Region | cr123_externalaccount |
+
+The rest of `cr123_order` and `cr123_region` moves. If a flow named *Notify sales of new order* uses
+`cr123_order.cr123_externalaccount`, `-Phase Dependencies` reports it as BLOCKING; add it to `FlowNameExclude`, or keep
+the table.
 
 ## Phases
 
 | Phase | What it does |
 | --- | --- |
 | **Init** | Writes a settings file template (doesn't overwrite one that exists). |
-| **Dependencies** | Read-only. Follows the dependency graph (see [Dependencies](#dependencies)) and writes `dependency-report.csv`. Exit code `1` if the target is missing a prerequisite. |
+| **Dependencies** | Read-only. Follows the dependency graph (see [Dependencies](#dependencies)) and writes `dependency-report.csv` and `left-out-references.csv`. Exit code `1` if the target is missing a prerequisite. |
 | **Prepare** | 1. Dependencies: stops before anything changes if the target is missing a prerequisite. 2. Org settings (applied). 3. Finds your solutions and customizations and packages them into Core, Apps, and Automation transport solutions in the **source**. 4. Imports managed prerequisites (`VendorZips`, in dependency order), then Core and Apps into the **target**, and recreates your solutions there. 5. Users, roles, and teams. 6. Coverage report. Rerun it whenever customizations change. |
 | **Sync** | GUID-preserving copy of the tables in scope (the first run is the initial load; later runs copy only changes since the last run), notes, and shares; then reconciliation (row counts, row checksums, lookups, created-on, state, owner, notes, shares, and columns) and the coverage report. Tables or columns that aren't in the target yet are skipped and reported (run **Prepare**). Options: `-DryRun`, `-SkipCompare`, `-FullResync`, `-DeleteTargetOnlyRows`, `-MaxDeletePercent`. |
 | **Cutover** | 1. Final sync. 2. Org settings (applied, then verified). 3. Reconciliation and coverage GO/NO-GO. 4. Autonumber seeds. 5. Automation solution (flows bound to connection references, imported off; `AutomationSettingsFile` supplies connections), then flows, connection references, and environment variables are added to your solutions. 6. Flow owners. Stops at the first failed gate; nothing after the final sync is changed. `-AcceptDifferences` continues past a NO-GO (logged). |
@@ -160,7 +184,9 @@ Everything goes in the state folder (`StateFolder`, default `.\migration-state` 
 | `customization-scope.csv` | Every publisher in the source: yours or not, and why |
 | `customization-coverage-*.csv` | Coverage report from Prepare and Package |
 | `customer-solutions.csv` | Your solutions recreated in the target, component by component |
-| `dependency-report.csv` | What was pulled in or moved, every managed solution needed and its status, and anything BLOCKING with what to do |
+| `dependency-report.csv` | What was pulled in, moved, or left out; every managed solution needed and its status; `ExcludeComponents` entries that match nothing; and anything BLOCKING with what to do |
+| `left-out-references.csv` | Lookups and relationships left out because they point at tables that aren't migrated |
+| `transit-<solution>-*.csv` | What was removed from or trimmed in each exported transport solution before its import, and why |
 | `missing-columns-*.csv` | Source columns Sync couldn't copy because the target doesn't have them yet |
 | `security-map.csv`, `security-gaps.csv`, `packaging-report.csv`, `settings-compare.csv`, `virtual-tables-enable.csv` | Security mapping and gaps, packaging (with where each component came from), settings comparison, and virtual tables enabled |
 | `support-bundle-*.zip` | Created by `-Phase SupportBundle` |
@@ -181,10 +207,17 @@ packaged whole), follows them to the end, and:
   `IgnoreSolutions` aren't required (see [Ignoring a solution](#ignoring-a-solution)).
 - Checks that tables needed from managed solutions exist in the target. Finance and operations virtual tables exist only
   after they're enabled: link the target to Finance and operations and run `-Phase VirtualTables` first.
+- Leaves out lookups and relationships that point at tables that aren't migrated (`IgnoreSolutions`,
+  `ExcludeComponents`, `ExcludePrefixes`) and aren't in the target, and reports by name anything that uses them and
+  can't be trimmed (see [Ignoring a solution](#ignoring-a-solution)). Relationships of tables packaged whole are
+  followed in both directions, so a relationship to a missing table is found here, not at import time.
 
 Each exported transport solution is checked once more against its own list of missing dependencies just before it's
-imported. `dependency-report.csv` lists what was pulled in or moved, every managed solution needed and its status, and
-anything BLOCKING with what to do. Run `-Phase Dependencies` on its own to check first; it changes nothing.
+imported; each problem names what needs the missing component. What the settings leave out is first removed from the
+exported copy in `OutFolder`, never from the source. The transport solutions in the source are only ever added to, so
+after a settings change you don't need to delete or edit them. `dependency-report.csv` lists what was pulled in, moved,
+or left out, every managed solution needed and its status, `ExcludeComponents` entries that match nothing, and anything
+BLOCKING with what to do. Run `-Phase Dependencies` on its own to check first; it changes nothing.
 
 For example, your tables named `contoso_...` are built on a managed solution called ContosoCore. Until the target has
 ContosoCore (or its .zip is in `VendorZips`), `-Phase Dependencies` reports it as BLOCKING and `-Phase Prepare` stops
@@ -243,8 +276,8 @@ What each phase writes:
 | Phase | Writes |
 | --- | --- |
 | Settings | Target org settings (with `-Apply`, and in Prepare and Cutover) |
-| Package | **Source** metadata: creates three transport solutions, adds existing components to them, and creates missing connection references. No publish unless `-PublishSource`. No data or component changes. |
-| Deploy, Automation | **Source**: bumps the transport solution's revision number and exports. **Target**: imports (an unmanaged import overwrites the same components in the target; target-only components are left alone), and creates your publishers and solutions if missing and adds their components (never removes). |
+| Package | **Source** metadata: creates three transport solutions, adds existing components to them, and creates missing connection references. No publish unless `-PublishSource`. No data or component changes. Nothing is ever removed from the source: what the settings leave out is removed from the exported copy. |
+| Deploy, Automation | **Source**: bumps the transport solution's revision number and exports. **OutFolder**: removes what the settings leave out from the exported copy (`transit-<solution>-*.csv`). **Target**: imports (an unmanaged import overwrites the same components in the target; target-only components are left alone), and creates your publishers and solutions if missing and adds their components (never removes). |
 | Security, FlowOwners | Reads the source; adds users, roles, teams, and members in the target. Never removes. |
 | Sync | Reads the source; writes the target. `-EnableChangeTracking` is the only option that changes the source (it turns on **Track changes**). |
 | Compare | Read-only on both |
@@ -296,6 +329,7 @@ them. Managed solutions you don't have the .zip for are listed as "not in target
 
 | Version | Changes |
 | --- | --- |
+| 1.5.2 | `IgnoreSolutions` leaves a solution out without import failures. Lookups and relationships on migrated tables that point at tables that aren't migrated (`IgnoreSolutions`, `ExcludeComponents`, `ExcludePrefixes`) and aren't in the target are left out, with the form fields, subgrids, quick views, navigation links, events, view columns, joins, column mappings, field permissions, app components, and site map entries that use them. They're listed in `left-out-references.csv`, removed from the exported copy before the import (`transit-*.csv`), and not copied by Sync or counted by reconciliation and coverage. What uses them and can't be trimmed (a flow, business rule, calculated column, key, or chart) is BLOCKING in `-Phase Dependencies`, by name. New setting `DropLookupsToLeftOutTables` (`$true`; `$false` = BLOCKING instead, the 1.5.1 behavior). Fix: `-Phase Dependencies` missed relationships of tables packaged whole to a table that isn't in the package, such as a lookup that an ignored solution's table has to one of yours (Dataverse files those dependency records under the other table), so **Prepare** failed at import with "needs N component(s) from solution ...". Nothing is ever removed from the source: components that an earlier run put in a transport solution and that the settings now leave out (tables, forms, views, choices, processes, web resources, roles) are removed from the exported copy, so after a settings change the transport solutions don't have to be deleted by hand. `ExcludeComponents`: IDs match with or without braces and in any case; entries that match nothing are a warning and "no match" in `dependency-report.csv`; an excluded ID is honored even for components found only through dependencies. `ExcludeTables` entries that match no table are a warning. Lists in the settings file are taken as written, so `FlowNameExclude` names with commas work (a single `'a,b'` string is still split). Pre-import check: every problem is logged, naming the component that needs what's missing. |
 | 1.5.1 | New `IgnoreSolutions` setting: leaves solutions (managed or unmanaged) out of the migration completely. Their components, everything on their tables, and their tables' rows aren't moved; a managed one isn't required in the target. Anything still migrated that needs them is BLOCKING in `-Phase Dependencies` unless the target already has the solution. Listed as "ignored" in the packaging, coverage, and your-solutions reports. System and transport solutions can't be ignored; unknown names are logged as a warning. |
 | 1.5 | Dependency-aware deployment. New `-Phase Dependencies`, and **Prepare** checks dependencies first and stops before changing anything if the target is missing a prerequisite: the dependency graph of everything packaged is followed to the end, unmanaged components something needs are pulled in, components move to an earlier transport solution when needed, managed solutions your customizations need are checked in the target, and `VendorZips` are imported in dependency order. Each exported transport solution is checked against its own missing-dependency list before import. Writes `dependency-report.csv`. Publishers: `PublisherUniqueName` is optional (default: the organization's Default Publisher) and only owns the transport solutions; the new `Publishers` setting lists more publishers to treat as yours, by unique name, display name, or prefix. A list in `PublisherUniqueName` is read the same way. Unknown names stop the run with the valid choices. |
 | 1.4.1 | Messages no longer ask you to send the support bundle to Microsoft. The SupportBundle help, the message after a bundle is created, and the hint when a phase stops describe it as one file for troubleshooting that you review before you share it. |
